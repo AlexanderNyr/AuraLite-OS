@@ -1,9 +1,8 @@
 /* process.c — per-process address spaces: fork, execve, wait4, spawn.
  *
- * Each user process has its own PML4. The scheduler switches CR3 based on
- * the TCB's pml4_phys field. fork() clones the address space (full copy);
- * execve() creates a fresh space and loads a new ELF; spawn() combines
- * process creation with ELF loading for the shell.
+ * Each user TCB owns one reference to an address_space object.  That object
+ * owns its PML4 and VMA metadata; pml4_phys in the TCB is a non-owning mirror
+ * retained only until the G1b.3 scheduler/paging migration.
  */
 
 #include <stdint.h>
@@ -15,6 +14,8 @@
 #include "kernel/proc/user.h"
 #include "kernel/arch/x86_64/paging.h"
 #include "kernel/arch/x86_64/cpu.h"
+#include "kernel/arch/x86_64/smp.h"
+#include "kernel/arch/x86_64/tlb_shootdown.h"
 #include "kernel/arch/x86_64/tss.h"
 #include "kernel/arch/x86_64/syscall.h"
 #include "kernel/lx/lx.h"
@@ -83,6 +84,70 @@ int sysvipc_fork_inherit(tcb_t *parent, tcb_t *child);
 static uint64_t choose_user_stack_top(void) {
     uint64_t pages = read_tsc() & 0xFULL; /* small per-exec entropy */
     return USER_STACK_TOP - pages * 0x1000ULL;
+}
+
+/* Runtime constructor: the returned initial reference is transferred to
+ * the TCB that receives this address space.  TCB::pml4_phys is only a
+ * compatibility mirror for the scheduler until G1b.3. */
+address_space_t *address_space_create(uint64_t pml4_phys) {
+    if (pml4_phys == 0 || pml4_phys == paging_get_kernel_pml4())
+        return NULL;
+
+    address_space_t *as = kmalloc(sizeof(*as));
+    if (!as)
+        return NULL;
+
+    if (address_space_init(as, pml4_phys) != 0) {
+        kfree(as);
+        return NULL;
+    }
+
+    return as;
+}
+
+/* Drop one TCB-owned reference.  The last owner destroys the whole object:
+ * page tables (including their user leaf references), VMA backing references,
+ * then the object storage.  The zombie picker guarantees no other TCB can be
+ * executing in this address space once its final owner reaches this function.
+ *
+ * Keep the post-drop refcount in the same critical section as the decrement;
+ * a second read could race the final owner freeing the object. */
+uint64_t address_space_release(address_space_t *as, uint32_t *refs_after) {
+    uint32_t refs = 0;
+    if (!as || !address_space_put_snapshot(as, &refs)) {
+        if (refs_after)
+            *refs_after = refs;
+        return 0;
+    }
+
+    if (refs_after)
+        *refs_after = 0;
+
+    uint64_t pml4_phys = as->pml4_phys;
+    uint64_t kernel_pml4 = paging_get_kernel_pml4();
+    ASSERT(pml4_phys != 0 && pml4_phys != kernel_pml4);
+    ASSERT(as->shm_attachments == NULL); /* G1b.5 owns this future list */
+
+    /* The last TCB may have exited while this CPU still carries its CR3 in
+     * kernel context.  Move to the shared kernel root before walking/freeing
+     * the dying hierarchy. */
+    uint64_t current_pml4 = read_cr3() & PAGE_ADDR_MASK;
+    if (current_pml4 == pml4_phys)
+        paging_switch_to(kernel_pml4);
+
+    uint64_t freed_frames = paging_free_address_space(pml4_phys);
+
+    /* Preserve the existing fire-and-forget shootdown contract.  CPUs that
+     * switched away are filtered by the per-CPU CR3/PCID residency tracker. */
+    if (smp_get_cpu_count() > 1)
+        tlb_shootdown_range(pml4_phys, 0, 0);
+
+    /* PTE mapping references are gone before VMA release drops SHMEM/file
+     * backing-object references. */
+    vma_free_all(&as->vma_list);
+    as->pml4_phys = 0;
+    kfree(as);
+    return freed_frames;
 }
 
 /* LX_COMPAT L4: @stack_x honours PT_GNU_STACK — an image that declares
@@ -450,8 +515,9 @@ load_and_jump(const void *elf_data, uint64_t elf_size) {
  * returns to user mode at the fork() call site with RAX=0. */
 static void fork_child_entry(void *arg) {
     (void)arg;
-    /* The TCB's pml4_phys is set to the cloned address space. The scheduler
-     * has already switched CR3 to it. We just need to return to user mode
+    /* The TCB's address_space owns the cloned PML4; pml4_phys is only the
+     * scheduler compatibility mirror until G1b.3. The scheduler has already
+     * switched CR3 to it. We just need to return to user mode
      * at the saved user RIP with RAX=0 (fork return for the child).  We
      * read the fork frame from the TCB (not from the global syscall_saved_*
      * registers, which the parent has long since overwritten with later
@@ -501,6 +567,8 @@ static void fork_child_entry(void *arg) {
 
 int64_t do_fork(void) {
     tcb_t *self = sched_current();
+    if (!self || !self->aspace)
+        return -EINVAL;
     uint64_t user_rip = self && self->saved_user_rip ? self->saved_user_rip
                                                      : syscall_saved_rcx;
     uint64_t user_rflags = self && self->saved_user_rip ? self->saved_user_rflags
@@ -511,11 +579,15 @@ int64_t do_fork(void) {
     kprintf("[proc] fork: cloning address space (user RIP=0x%llx)\n",
             (unsigned long long)user_rip);
 
-    /* 1) Clone the page tables. Shared VMAs stay shared; private writable
-     *    pages are converted to COW by paging_clone_user_space(). */
     uint64_t child_pml4 = paging_clone_user_space();
     if (child_pml4 == 0) {
         kprintf("[proc] fork: address space clone failed\n");
+        return -ENOMEM;
+    }
+
+    address_space_t *child_aspace = address_space_create(child_pml4);
+    if (!child_aspace) {
+        (void)paging_free_address_space(child_pml4);
         return -ENOMEM;
     }
     kprintf("[proc] fork: cloned to PML4 phys 0x%llx\n",
@@ -529,13 +601,14 @@ int64_t do_fork(void) {
     tcb_t *child = kthread_create_unstarted(fork_child_entry, NULL,
                                             "fork-child");
     if (child == NULL) {
-        (void)paging_free_address_space(child_pml4);
-        if (rflags & 0x200ULL) __asm__ volatile ("sti" ::: "memory");
+        (void)address_space_release(child_aspace, NULL);
+        if (rflags & 0x200ULL)
+            __asm__ volatile ("sti" ::: "memory");
         return -EAGAIN;
     }
 
-    child->pml4_phys = child_pml4;
-    aspace_get(child_pml4);       /* child owns one address-space reference */
+    child->aspace = child_aspace;
+    child->pml4_phys = child_aspace->pml4_phys; /* G1b.3 scheduler mirror */
     child->parent = parent;
 
     /* Snapshot the user return frame before the parent can issue another
@@ -563,31 +636,48 @@ int64_t do_fork(void) {
         child->brk = task_brk_get(parent);
         child->sh_brk = NULL;
         child->persona = parent->persona;
-        child->mmap_next = parent->mmap_next;
-        child->vma_list = NULL;
+        
+        address_space_t *parent_aspace = parent->aspace;
 
-        /* Clone full VMA metadata, including shmid and backing references.
-         * vma_insert() is NOT sufficient here: it deliberately creates a new
-         * ordinary VMA and would erase VMA_SHMEM's object identity. */
-        uint64_t vf = spinlock_acquire_irqsave(&parent->vma_lock);
-        vma_t *vma = parent->vma_list;
+        uint64_t parent_vf =
+            spinlock_acquire_irqsave(&parent_aspace->vma_lock);
+        /* The child is still unpublished, but take its destination lock too:
+         * vma_clone_entry() requires the destination list lock by contract. */
+        uint64_t child_vf =
+            spinlock_acquire_irqsave(&child_aspace->vma_lock);
+
+        child_aspace->mmap_next = parent_aspace->mmap_next;
+
+        vma_t *vma = parent_aspace->vma_list;
         int vma_rc = 0;
+
         while (vma) {
-            vma_rc = vma_clone_entry(&child->vma_list, vma);
-            if (vma_rc != 0) break;
+            vma_rc = vma_clone_entry(&child_aspace->vma_list, vma);
+            if (vma_rc != 0)
+                break;
+
             vma = vma->next;
         }
-        spinlock_release_irqrestore(&parent->vma_lock, vf);
+
+        spinlock_release_irqrestore(&child_aspace->vma_lock, child_vf);
+        spinlock_release_irqrestore(&parent_aspace->vma_lock, parent_vf);
 
         if (vma_rc != 0) {
-            vma_free_all(&child->vma_list);
-            uint64_t dead_pml4 = child->pml4_phys;
+            /* Release the child's address-space object reference. */
+            address_space_t *dead_as = child->aspace;
+            child->aspace = NULL;
             child->pml4_phys = 0;
-            if (dead_pml4 && aspace_put(dead_pml4))
-                (void)paging_free_address_space(dead_pml4);
-            child->state = THREAD_DEAD;
-            child->waited = 1;
-            if (rflags & 0x200ULL) __asm__ volatile ("sti" ::: "memory");
+            (void)address_space_release(dead_as, NULL);
+
+            /* The child was never published, so it must not become a zombie. */
+            int abort_rc = thread_abort_unstarted(child);
+            if (abort_rc != 0) {
+                kprintf("[proc] FATAL: could not abort incomplete fork child "
+                        "(rc=%d)\n", abort_rc);
+            }
+
+            if (rflags & 0x200ULL)
+                __asm__ volatile ("sti" ::: "memory");
             return -ENOMEM;
         }
 
@@ -598,14 +688,23 @@ int64_t do_fork(void) {
          * attachments empty and rolls back all increments. */
         int shm_rc = sysvipc_fork_inherit(parent, child);
         if (shm_rc != 0) {
-            vma_free_all(&child->vma_list);
-            uint64_t dead_pml4 = child->pml4_phys;
+            /* Detach the object from the TCB before releasing its reference. */
+            address_space_t *dead_as = child->aspace;
+            child->aspace = NULL;
+            child_aspace = NULL;
             child->pml4_phys = 0;
-            if (dead_pml4 && aspace_put(dead_pml4))
-                (void)paging_free_address_space(dead_pml4);
-            child->state = THREAD_DEAD;
-            child->waited = 1;
-            if (rflags & 0x200ULL) __asm__ volatile ("sti" ::: "memory");
+            (void)address_space_release(dead_as, NULL);
+
+            /* sysvipc_fork_inherit() rolls back its partial SHM inheritance;
+             * this TCB was never published and must be destroyed directly. */
+            int abort_rc = thread_abort_unstarted(child);
+            if (abort_rc != 0) {
+                kprintf("[proc] FATAL: could not abort incomplete fork child "
+                        "(rc=%d)\n", abort_rc);
+            }
+
+            if (rflags & 0x200ULL)
+                __asm__ volatile ("sti" ::: "memory");
             return shm_rc;
         }
 
@@ -711,7 +810,7 @@ static int64_t execve_image(const char *path, struct exec_args *ea, int depth) {
     vfs_close_on_exec();
 
     /* POSIX execve(): caught signals reset to SIG_DFL; signals set to SIG_IGN
-     * stay ignored.  The blocked mask and pending set are preserved.
+     * stay ignored.
      * FIX_R6 extension: the job-control stops (SIGTSTP/SIGTTIN/SIGTTOU) go
      * back to SIG_DFL even when ignored — interactive shells ignore them so
      * the SHELL itself cannot be suspended from its own keyboard, and child
@@ -725,6 +824,7 @@ static int64_t execve_image(const char *path, struct exec_args *ea, int depth) {
                 if (cur->sig_actions[s].sa_handler != SIG_IGN ||
                     s == SIGTSTP || s == SIGTTIN || s == SIGTTOU)
                     cur->sig_actions[s].sa_handler = SIG_DFL;
+
                 cur->sig_actions[s].sa_flags = 0;
                 cur->sig_actions[s].sa_mask = 0;
             }
@@ -736,15 +836,21 @@ static int64_t execve_image(const char *path, struct exec_args *ea, int depth) {
     if (fd < 0) {
         /* RESIDUE2 T1: vfs_open already returns a native -Exxx. */
         kprintf("[proc] execve: '%s' open failed (%d)\n", path, fd);
-        exec_args_free(ea); kfree(ea);
+        exec_args_free(ea);
+        kfree(ea);
         return fd;
     }
 
     struct vnode *vn = vfs_get_vnode(fd);
     if (vn) {
         tcb_t *cur = sched_current();
-        if (cur && (vn->mode & 04000)) cur->euid = vn->uid;
-        if (cur && (vn->mode & 02000)) cur->egid = vn->gid;
+
+        if (cur && (vn->mode & 04000))
+            cur->euid = vn->uid;
+
+        if (cur && (vn->mode & 02000))
+            cur->egid = vn->gid;
+
         /* Refuse to "execute" a directory: without this check vfs_read() on
          * a directory vnode returns 0 bytes, which then surfaces as a
          * confusing "[elf] too small (0 bytes)" / "ELF load failed" instead
@@ -752,218 +858,286 @@ static int64_t execve_image(const char *path, struct exec_args *ea, int depth) {
         if (vn->type == VFS_TYPE_DIR) {
             kprintf("[proc] execve: '%s' is a directory\n", path);
             vfs_close(fd);
-            exec_args_free(ea); kfree(ea);
-            return -EACCES;   /* POSIX: executing a directory is EACCES */
+            exec_args_free(ea);
+            kfree(ea);
+            return -EACCES;
         }
     }
 
     /* Read the entire file.  The old fixed 256 KiB buffer held every
      * native binary (they are -nostdlib small), but a statically linked
      * Linux glibc program — the LX_COMPAT ladder's first rung — is
-     * ~800 KiB before stripping, and busybox is bigger still.  Size the
-     * buffer from the vnode when the size is known, capped at 8 MiB
-     * (nothing on the ladder approaches it; the cap keeps a corrupt
-     * size field from exhausting the kheap).  Unknown size (0) keeps
-     * the 256 KiB floor. */
+     * ~800 KiB before stripping, and busybox is bigger still.
+     * Size the buffer from the vnode when the size is known, capped at
+     * 8 MiB. Unknown size (0) keeps the 256 KiB floor. */
     uint64_t img_size = vn ? vn->size : 0;
     if (img_size > 8 * 1024 * 1024) {
         kprintf("[proc] execve: '%s' too large (%llu bytes)\n",
                 path, (unsigned long long)img_size);
         vfs_close(fd);
-        exec_args_free(ea); kfree(ea);
+        exec_args_free(ea);
+        kfree(ea);
         return -EINVAL;
     }
-    uint64_t buf_cap = img_size > (256 * 1024) ? img_size : (256 * 1024);
+
+    uint64_t buf_cap = img_size > (256 * 1024)
+                     ? img_size
+                     : (256 * 1024);
+
     uint8_t *buf = kmalloc(buf_cap);
     if (!buf) {
         vfs_close(fd);
-        exec_args_free(ea); kfree(ea);
+        exec_args_free(ea);
+        kfree(ea);
         return -ENOMEM;
     }
+
     int64_t total = 0;
     int64_t n;
+
     while ((n = vfs_read(fd, buf + total, buf_cap - total)) > 0) {
         total += n;
     }
+
     vfs_close(fd);
+
     kprintf("[proc] execve: read %lld bytes\n", (long long)total);
 
-    /* RESIDUE2 T1: "#!" binfmt_script.  A file starting with "#!" re-execs
+    /* RESIDUE2 T1: "#!" binfmt_script. A file starting with "#!" re-execs
      * its interpreter with argv = [interp, (optional-arg), this-path,
-     * caller's argv[1..]] — the caller's argv[0] is replaced by the script
-     * path, exactly as the Linux kernel's binfmt_script builds it.  Depth
-     * is capped (a script execing a script is legal; a loop is not). */
+     * caller's argv[1..]]. */
     if (total >= 2 && buf[0] == '#' && buf[1] == '!') {
         if (depth >= 4) {
             kfree(buf);
-            exec_args_free(ea); kfree(ea);
+            exec_args_free(ea);
+            kfree(ea);
             kprintf("[proc] execve: '#!' nesting too deep\n");
             return -ELOOP;
         }
-        char interp[128]; char iarg[128];
+
+        char interp[128];
+        char iarg[128];
+
         if (shebang_parse(buf, total, interp, sizeof interp,
                           iarg, sizeof iarg) < 0) {
             kfree(buf);
-            exec_args_free(ea); kfree(ea);
-            return -ENOEXEC;   /* bare "#!" with no interpreter */
+            exec_args_free(ea);
+            kfree(ea);
+            return -ENOEXEC;
         }
+
         /* Rebuild the argv vector for the interpreter. */
         struct exec_args *ea2 = kmalloc(sizeof(struct exec_args));
         if (!ea2) {
             kfree(buf);
-            exec_args_free(ea); kfree(ea);
+            exec_args_free(ea);
+            kfree(ea);
             return -ENOMEM;
         }
+
+        memset(ea2, 0, sizeof(*ea2));
+
         int k = 0;
         size_t li = strlen(interp);
         size_t la = strlen(iarg);
+
         ea2->argv[k] = kmalloc(li + 1);
-        if (!ea2->argv[k]) goto script_oom;
+        if (!ea2->argv[k])
+            goto script_oom;
+
         memcpy(ea2->argv[k], interp, li + 1);
         k++;
+
         if (la) {
             ea2->argv[k] = kmalloc(la + 1);
-            if (!ea2->argv[k]) goto script_oom;
+            if (!ea2->argv[k])
+                goto script_oom;
+
             memcpy(ea2->argv[k], iarg, la + 1);
             k++;
         }
+
         size_t plen = strlen(path) + 1;
         ea2->argv[k] = kmalloc(plen);
-        if (!ea2->argv[k]) goto script_oom;
+        if (!ea2->argv[k])
+            goto script_oom;
+
         memcpy(ea2->argv[k], path, plen);
         k++;
+
         for (int i = 1; i < ea->argc && k < EXEC_MAX_ARGS; i++, k++) {
             size_t slen = strlen(ea->argv[i]) + 1;
+
             ea2->argv[k] = kmalloc(slen);
-            if (!ea2->argv[k]) goto script_oom;
+            if (!ea2->argv[k])
+                goto script_oom;
+
             memcpy(ea2->argv[k], ea->argv[i], slen);
         }
+
         ea2->argv[k] = NULL;
         ea2->argc = k;
+
         for (int i = 0; i < ea->envc && i < EXEC_MAX_ARGS; i++) {
-            ea2->envp[i] = ea->envp[i];   /* environment hands over as-is */
+            ea2->envp[i] = ea->envp[i];
             ea->envp[i] = NULL;
         }
+
         ea2->envp[ea->envc] = NULL;
         ea2->envc = ea->envc;
+
         kfree(buf);
-        exec_args_free(ea); kfree(ea);
+        exec_args_free(ea);
+        kfree(ea);
+
         kprintf("[proc] execve: '#!' -> %s\n", interp);
         return execve_image(interp, ea2, depth + 1);
 
     script_oom:
         kfree(buf);
-        exec_args_free(ea); kfree(ea);
+        exec_args_free(ea);
+        kfree(ea2);
+        exec_args_free(ea);
+        kfree(ea);
         return -ENOMEM;
     }
 
-    /* 1b) LX_COMPAT L4: a PT_INTERP segment names the dynamic loader
-     * (e.g. /lib64/ld-linux-x86-64.so.2).  Read it NOW, while a failure
-     * can still return an errno with the caller's address space intact —
-     * Linux's execve fails ENOENT when the interpreter is missing, and so
-     * do we.  The bytes are handed to load_and_jump_args, which maps the
-     * loader and frees both images. */
+    /* 1b) LX_COMPAT L4: read the PT_INTERP dynamic loader before replacing
+     * the current address space. Failures can still return an errno while
+     * the caller's image is intact. */
     uint8_t *interp_buf = NULL;
     uint64_t interp_size = 0;
+
     {
         char interp_path[128];
+
         if (elf_interp_path(buf, (uint64_t)total, interp_path,
                             sizeof(interp_path))) {
             int ifd = vfs_open(interp_path, O_RDONLY, 0);
+
             if (ifd < 0) {
                 kprintf("[proc] execve: interpreter '%s' open failed (%d)\n",
                         interp_path, ifd);
+
                 kfree(buf);
-                exec_args_free(ea); kfree(ea);
+                exec_args_free(ea);
+                kfree(ea);
                 return ifd;
             }
+
             struct vnode *ivn = vfs_get_vnode(ifd);
             uint64_t isz = ivn ? ivn->size : 0;
+
             if (isz > 8 * 1024 * 1024) {
                 vfs_close(ifd);
                 kfree(buf);
-                exec_args_free(ea); kfree(ea);
+                exec_args_free(ea);
+                kfree(ea);
                 return -EINVAL;
             }
-            uint64_t icap = isz > (256 * 1024) ? isz : (256 * 1024);
+
+            uint64_t icap = isz > (256 * 1024)
+                          ? isz
+                          : (256 * 1024);
+
             interp_buf = kmalloc(icap);
             if (!interp_buf) {
                 vfs_close(ifd);
                 kfree(buf);
-                exec_args_free(ea); kfree(ea);
+                exec_args_free(ea);
+                kfree(ea);
                 return -ENOMEM;
             }
+
             uint64_t itot = 0;
             int64_t in;
-            while ((in = vfs_read(ifd, interp_buf + itot, icap - itot)) > 0) {
+
+            while ((in = vfs_read(ifd, interp_buf + itot,
+                                  icap - itot)) > 0) {
                 itot += (uint64_t)in;
             }
+
             vfs_close(ifd);
             interp_size = itot;
+
             kprintf("[proc] execve: interpreter '%s' (%llu bytes)\n",
                     interp_path, (unsigned long long)interp_size);
         }
     }
 
-    /* 2) Create a fresh address space.  Q14: execve detaches SysV shm
-     * segments (POSIX/Linux semantics) — the address space is about to be
-     * replaced wholesale. */
-    {
-        tcb_t *cur_vma = sched_current();
-        if (cur_vma) {
-            sysvipc_shm_detach_all(cur_vma);
-            vma_free_all(&cur_vma->vma_list);
-        }
-    }
+    /* 2) Allocate the new page-table root. */
     uint64_t new_pml4 = paging_new_address_space();
     if (new_pml4 == 0) {
         kfree(buf);
-        if (interp_buf) kfree(interp_buf);
-        exec_args_free(ea); kfree(ea);
+        if (interp_buf)
+            kfree(interp_buf);
+        exec_args_free(ea);
+        kfree(ea);
         return -ENOMEM;
     }
 
-    /* 3) Switch to it and retire the old user address space. */
+    /* 3) Create the new address-space object.
+     * It owns the VMA metadata and mmap allocator state for this PML4. */
+    address_space_t *new_aspace = address_space_create(new_pml4);
+    if (!new_aspace) {
+        (void)paging_free_address_space(new_pml4); /* object was never created */
+
+        kfree(buf);
+        if (interp_buf)
+            kfree(interp_buf);
+        exec_args_free(ea);
+        kfree(ea);
+        return -ENOMEM;
+    }
+
     tcb_t *cur = sched_current();
-    uint64_t old_pml4 = (cur ? cur->pml4_phys : 0);
+    if (!cur) {
+        (void)address_space_release(new_aspace, NULL);
+
+        kfree(buf);
+        if (interp_buf)
+            kfree(interp_buf);
+        exec_args_free(ea);
+        kfree(ea);
+        return -ESRCH;
+    }
+
+    /* G1b.5 will move SHM attachment ownership to address_space_t.
+     * For now, detach the current TCB's attachments before changing AS. */
+    sysvipc_shm_detach_all(cur);
+
+    address_space_t *old_aspace = cur->aspace;
+    ASSERT(old_aspace != NULL || cur->pml4_phys == 0);
+
+    /* 4) Switch to the new address space and update the current TCB. */
     paging_switch_to(new_pml4);
 
-    /* 4) Update the current TCB to point to the new address space. */
-    if (cur) {
-        cur->pml4_phys = new_pml4;
-        cur->mmap_next = 0;
-        /* LX_COMPAT L1: select the NEW image's personality — an exec
-         * from the /linux subtree speaks the Linux number map, anything
-         * else speaks native.  Re-derived on every execve, so a re-exec
-         * out of the prefix returns to native and a nested /linux exec
-         * inside a shell script stays lx.  This runs after the point of
-         * no return (the old address space is gone), which is where
-         * every other per-image TCB update lives. */
-        cur->persona = lx_path_is_lx(path) ? PERSONA_LX : PERSONA_NATIVE;
-    }
-    /* RESIDUE3 C2: the exec'ing thread TAKES the new space and DROPS the old
-     * one.  It must not free the old page tables here: with CLONE_VM siblings
-     * still running, this thread is not necessarily the old space's last
-     * owner.  Before C2 that free was unconditional — an exec in one thread
-     * tore the address space out from under every other thread in the group. */
-    aspace_get(new_pml4);
-    if (old_pml4 && old_pml4 != new_pml4 && aspace_put(old_pml4)) {
-        (void)paging_free_address_space(old_pml4);
-    }
+    cur->aspace = new_aspace;
+    cur->pml4_phys = new_aspace->pml4_phys; /* G1b.3 scheduler mirror */
 
-    /* 5) Load and jump (does not return).  Pass the captured argv/envp so they
-     *    are materialised on the new process's initial user stack.  AT_EXECFN
-     *    gets a kernel copy of the path (load_and_jump_args frees it); the
-     *    interpreter image (L4) rides along and is freed there too. */
+    cur->persona = lx_path_is_lx(path)
+                 ? PERSONA_LX
+                 : PERSONA_NATIVE;
+
+    /* The new object's initial reference is now owned by this TCB.  Drop
+     * only this thread's old reference; CLONE_VM siblings may still own it. */
+    if (old_aspace)
+        (void)address_space_release(old_aspace, NULL);
+
+    /* 5) Load and jump. This does not return.
+     * Pass argv/envp to the new image's initial user stack. */
     {
         size_t eflen = strlen(path) + 1;
         char *ef = kmalloc(eflen);
-        if (ef) memcpy(ef, path, eflen);
+
+        if (ef)
+            memcpy(ef, path, eflen);
+
         load_and_jump_args(buf, (uint64_t)total, ea, ef,
                            interp_buf, interp_size);
     }
 
-    return -1;   /* not reached */
+    return -1; /* not reached */
 }
 
 /* ---- wait4() ---- */
@@ -1230,40 +1404,33 @@ int64_t process_spawn_argv(const char *path, uint64_t user_argv) {
     /* Create a new address space. */
     uint64_t new_pml4 = paging_new_address_space();
     if (new_pml4 == 0) {
-        if (script_ea || script_path) goto spawn_script_oom;
+        if (script_ea || script_path)
+            goto spawn_script_oom;
         return -ENOMEM;
     }
-    /* If we are spawning from a thread that has a VMA list, 
-     * the child starts with a fresh one, but we don't need to 
-     * clear the parent's. Wait, process_spawn creates a NEW thread.
-     * So child->vma_list should be NULL. */
+
+    address_space_t *new_aspace = address_space_create(new_pml4);
+    if (!new_aspace) {
+        (void)paging_free_address_space(new_pml4);
+        if (script_ea || script_path)
+            goto spawn_script_oom;
+        return -ENOMEM;
+    }
+    /* The new address_space starts with an empty VMA list. */
 
     /* Create a thread that will load the ELF in its own address space. */
-    /* We need to pass the path somehow; for simplicity, we use a known
-     * mechanism: the thread reads from the VFS directly. */
-    /* But wait — the spawn_thread runs in the KERNEL's address space first
-     * (the scheduler switches CR3 based on pml4_phys). So we set pml4_phys
-     * AFTER vfs_open but BEFORE elf_load. This means the thread must do:
-     * 1. vfs_open + read (in kernel space — safe, kernel half shared)
-     * 2. switch to its own address space
-     * 3. elf_load + jump_to_user
-     *
-     * Actually, since the scheduler switches CR3 when it picks this thread,
-     * we need to be careful. The thread starts running in its OWN address
-     * space (because the scheduler switches to child_pml4 before context_switch).
-     * But the user half is empty! So vfs_open/read work fine (kernel half is
-     * shared), but we need to load the ELF into THIS address space.
-     *
-     * This actually works: the thread runs with child_pml4 active, calls
-     * elf_load which maps into the CURRENT (child) address space. Perfect.
-     */
+    /* The scheduler still consumes the non-owning pml4_phys mirror until
+     * G1b.3.  It switches to this new root before spawn_thread() runs; the
+     * kernel half is shared, so VFS I/O remains available while elf_load()
+     * populates this child's user half. */
 
     /* Allocate a copy of the path string (the caller's stack might change). */
     char *path_copy = kmalloc(strlen(path) + 1);
     if (!path_copy) {
         if (script_ea) { exec_args_free(script_ea); kfree(script_ea); }
         if (script_path) kfree(script_path);
-        (void)paging_free_address_space(new_pml4);
+
+        (void)address_space_release(new_aspace, NULL);
         return -ENOMEM;
     }
     strcpy(path_copy, path);
@@ -1282,7 +1449,7 @@ int64_t process_spawn_argv(const char *path, uint64_t user_argv) {
         ea = kmalloc(sizeof(struct exec_args));
         if (!ea) {
             kfree(path_copy);
-            (void)paging_free_address_space(new_pml4);
+            (void)address_space_release(new_aspace, NULL);
             return -ENOMEM;
         }
         int64_t cap = exec_args_capture(ea, user_argv, 0);
@@ -1290,7 +1457,7 @@ int64_t process_spawn_argv(const char *path, uint64_t user_argv) {
             kprintf("[proc] spawn: bad argv (%lld)\n", (long long)cap);
             kfree(ea);
             kfree(path_copy);
-            (void)paging_free_address_space(new_pml4);
+            (void)address_space_release(new_aspace, NULL);
             return cap;   /* -EFAULT / -E2BIG / -ENOMEM, native */
         }
     }
@@ -1299,25 +1466,24 @@ int64_t process_spawn_argv(const char *path, uint64_t user_argv) {
     if (!pl) {
         if (ea) { exec_args_free(ea); kfree(ea); }
         kfree(path_copy);
-        (void)paging_free_address_space(new_pml4);
+        (void)address_space_release(new_aspace, NULL);
         return -ENOMEM;
     }
     pl->path = path_copy;
     pl->args = ea;
 
-    /* FIX_R3: created UNSTARTED — pml4_phys, vmas, credentials and the cwd
-     * below must be in place before any cpu may schedule the child. */
+    /* FIX_R3: created UNSTARTED — address_space/pml4 mirror, credentials and
+     * cwd must be in place before any CPU may schedule the child. */
     tcb_t *child = kthread_create_unstarted(spawn_thread, pl, path);
     if (child == NULL) {
         if (ea) { exec_args_free(ea); kfree(ea); }
         kfree(pl);
         kfree(path_copy);
-        (void)paging_free_address_space(new_pml4);
+        (void)address_space_release(new_aspace, NULL);
         return -EAGAIN;
     }
-    child->pml4_phys = new_pml4;
-    aspace_get(new_pml4);     /* RESIDUE3 C2: the spawned child is owner #1 */
-    child->vma_list = NULL;
+    child->aspace = new_aspace;
+    child->pml4_phys = new_aspace->pml4_phys; /* G1b.3 scheduler mirror */
     child->parent = sched_current();
     /* LX_COMPAT L1: spawn loads the ELF through its own path (below),
      * not through execve_image(), so the /linux prefix rule must be

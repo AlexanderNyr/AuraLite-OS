@@ -1,6 +1,6 @@
 # GUIMODERN_PLAN.md
 
-**Status (2026-11-28): G0 audit is established; G1a implementation is integrated, the x86_64 kernel build passes, and targeted tests for the G1a changes pass. The broader test suite currently encounters an unrelated FS-stage failure during parallel filesystem development.** Do not mark unrelated FS failures as G1a regressions.
+**Status (2026-11-29): G0 audit is established. G1a is integrated; the x86_64 kernel build and targeted G1a tests pass. G1b.1 and G1b.2 implementation changes are integrated, and the dedicated host test target `./build/test_aspace` builds and runs successfully with 9/9 tests passing. This validates the scoped address-space reference-accounting and address-space-owned VMA metadata contracts covered by that test. It does not claim SMP correctness, full kernel lifecycle coverage or QEMU process-lifecycle verification. The broader test suite currently encounters an unrelated FS-stage failure during parallel filesystem development. Do not mark that failure as a G1a or G1b regression without evidence.**
 
 This plan tracks the migration of AuraLite-OS GUI ownership from kernel space to userspace. It is intentionally incremental: preserve working rendering code and public client APIs where possible, move ownership boundaries first, and remove `kernel/gui/` only after the userspace replacement is demonstrably complete.
 
@@ -42,7 +42,11 @@ Kernel (mechanisms only)
 - Rust already contains useful rendering work: compositor snapshots, dirty regions, drawing, desktop code and MSDF text. These are migration candidates, not automatic rewrite targets.
 - Current C window surfaces are backed by kernel-managed physical frames/HHDM mappings. Userspace cannot safely inherit that implementation by changing pointer types; it needs kernel-managed shared objects and explicit mappings into both client and compositor address spaces.
 - SysV SHM (`kernel/ipc/sysvipc.c`) and anonymous shared memory (`kernel/mm/shmem.c`) are separate systems. Do not turn SysV IPC into a GUI-specific API.
-- The VMA list and lock currently live in each TCB. `CLONE_VM` copies the list pointer but not a shared lock/list owner. This remains a known correctness issue and is not solved by the current G1a work.
+- Before G1b.1/G1b.2, VMA-list ownership and synchronization were TCB-local, which made CLONE_VM sharing unsafe.
+- The G1b.1/G1b.2 changes move the VMA-list head, VMA lock and mmap allocator state (`mmap_next`) into `address_space_t`. The TCB no longer owns its own VMA list or mmap allocator fields. The dedicated host test verifies the shared-object metadata model and independent metadata between address spaces; source-wide call-site and runtime/SMP verification remain separate checks.
+- `TCB::pml4_phys` remains a temporary non-owning scheduler mirror until G1b.3; address-space ownership is intended to reside in `address_space_t`.
+- Fork snapshot consistency across page tables, VMA metadata and SHM remains a separate G1b.4 requirement; moving VMA metadata does not by itself establish an atomic fork snapshot.
+- SysV SHM attachment bookkeeping remains TCB-owned and is scheduled for G1b.5.
 - GUI migration must remain portable at the ABI/protocol level across x86_64, RV64 and AArch64. Architecture-specific mapping and device operations stay behind kernel interfaces.
 
 ## 3. Decisions and invariants
@@ -96,20 +100,148 @@ Verification:
 - Targeted G1a tests must be evaluated independently from unrelated filesystem test failures.
 - Filesystem-stage failures caused by concurrent FS development are tracked separately and must not be treated as G1a regressions without evidence of a dependency.
 
-#### G1b — Address-space metadata ownership and VM edge cases
+#### G1b — Address-space metadata ownership and VM correctness
+
+**Status (2026-11-29): G1b.1 and G1b.2 implementation is integrated and the dedicated host test target `./build/test_aspace` passes 9/9 tests. The current tests cover object reference accounting/diagnostics and the address-space ownership and aliasing model for VMA metadata, lock and mmap cursor. They do not establish SMP correctness, exercise the complete kernel VMA/mmap call paths, or replace the remaining G1b lifecycle and QEMU verification. G1b.3–G1b.6 have not been implemented and remain pending.**
+
+G1b is divided into six independently auditable implementation stages. The G1b.1/G1b.2 host tests validate the scoped object and metadata contracts; they are not proof that all address-space lifecycle and SMP invariants are already satisfied. In particular, `TCB::pml4_phys` remains as a temporary non-owning mirror, fork snapshot atomicity is deferred to G1b.4, and SysV SHM attachment ownership is deferred to G1b.5.
+
+##### G1b.1 — Address-space object, refcount and lifecycle
+
+**Status: implementation integrated; targeted host tests pass (part of `./build/test_aspace`, 9/9 total).**
+
+Changes applied:
+- Introduce/use `address_space_t` as the owner of a user PML4 root.
+- Centralize address-space reference accounting in the address-space object instead of the legacy PML4-keyed reference table/API.
+- Give each owning TCB an address-space reference; threads sharing an address space acquire their own reference to the same object.
+- Route address-space creation, sharing and release through the address-space lifecycle API in the touched fork, execve, spawn/shell, thread-exit and reaper paths.
+- Make final address-space release the owner of page-table teardown, VMA cleanup and address-space object destruction.
+- Keep `TCB::pml4_phys` temporarily as a non-owning compatibility mirror for scheduler/legacy consumers until G1b.3.
+
+Passed targeted host-test coverage:
+- Initialize a valid caller-owned address-space object and verify its initial reference and metadata state.
+- Reject NULL, zero-root and unaligned-root initialization/input cases.
+- Acquire/drop multiple references and verify final-owner behavior.
+- Verify `address_space_put_snapshot()` returns the post-drop reference count and diagnostics track live, shared, last-put and duplicate-put counters.
+- Verify independent address-space objects maintain independent metadata.
+
+Remaining verification:
+- Audit every address-space creation, acquire, transfer and release path, including all failure and rollback branches.
+- Verify fork, `CLONE_VM`, execve, spawn, shell startup, thread exit and zombie reaping against the one-reference-per-owning-TCB rule.
+- Verify that the runtime final `address_space_release()` destroys the address space exactly once and that no path performs a second teardown. The current host test uses caller-owned storage and `address_space_put()`; it does not run the allocator/paging-dependent destructor.
+- Verify failed thread creation, incomplete fork and failed exec release or transfer references correctly.
+- Verify page-table teardown and SMP TLB invalidation prevent stale translations from referencing reclaimed frames.
+- Run kernel/QEMU lifecycle tests as those paths become available.
+
+##### G1b.2 — Move VMA metadata and mmap allocator into address_space
+
+**Status: implementation integrated; targeted host metadata-ownership tests pass (part of `./build/test_aspace`, 9/9 total).**
+
+Changes applied:
+- Move the VMA-list head from TCB into `address_space_t`.
+- Move VMA-list synchronization (`vma_lock`) into the address-space object.
+- Move `mmap_next` and address-space-wide VA allocation state into the object.
+- Remove the TCB-owned VMA-list, VMA-lock and mmap allocator fields.
+- Update the touched VMA and mmap paths to access the list, lock and allocator through the owning address space.
+- Make `CLONE_VM` threads share one VMA-list head, lock and allocator state by sharing the same address-space object.
+- Preserve VMA backing-object reference handling in the existing clone/split/destruction paths; audit all rollback paths before considering this fully verified.
+
+Passed targeted host-test coverage:
+- Verify VMA-list, lock and mmap cursor fields are initialized in the address-space object.
+- Verify two simulated `CLONE_VM` owners pointing to the same object observe the same VMA-list head, lock state and mmap cursor.
+- Verify distinct address-space objects maintain independent VMA-list heads, locks and mmap cursors, modeling the metadata separation required for fork-created spaces.
+- Verify metadata changes made through one address-space reference are visible through another reference to the same object and do not alter a distinct object.
+
+Remaining verification:
+- Audit every VMA-list, VMA-lock and mmap allocator access across page fault, ELF, mmap, munmap, mprotect and related code; no TCB-local or stale compatibility access should remain.
+- Verify that every reader and writer uses the same address-space lock and that lock ordering does not introduce deadlocks.
+- Verify fork creates an independent VMA list with correct backing references, while `CLONE_VM` threads use the same list and allocator state.
+- Verify VMA clone rollback releases every partially created entry and backing reference.
+- Exercise the real VMA insertion/removal, range-allocation and mmap syscall paths in kernel tests.
+- Test concurrent VMA operations on SMP, including map/unmap/fault interactions.
+- Verify address-space destruction drains the VMA list exactly once after the final reference is released.
+
+##### G1b.3 — Migrate scheduler, paging, ELF and syscall consumers
 
 **Status: pending.**
 
 Deliverables:
-- Move VMA list and VMA lock ownership from TCB into a refcounted address-space metadata object shared by `CLONE_VM` threads.
-- Ensure every sibling uses the same list head and same lock.
-- Audit exec/exit/reap ordering for address-space metadata and VMA lifetime.
-- Audit mixed-range `MAP_FIXED`, partial `munmap`, `mprotect`, `MADV_DONTNEED`, page-cache writeback and SysV SHM unmap rules.
+- Make the scheduler obtain the active PML4 from `address_space_t`.
+- Remove the temporary non-owning `TCB::pml4_phys` mirror.
+- Convert remaining paging and process consumers to the address-space interface.
+- Remove obsolete compatibility paths that access the PML4 independently.
+- Keep ELF loading, page faults and syscalls consistently address-space-based.
 
 Exit gate:
-- `CLONE_VM` insert/remove/fault operations are race-safe across CPUs.
-- One thread cannot mutate a private copy of a supposedly shared VMA-list head.
-- VM regression suite passes under SMP and memory-pressure testing.
+- No runtime subsystem depends on TCB-owned PML4 state.
+- All user address-space switches use the same ownership model.
+- x86_64 build and runtime process tests pass.
+
+##### G1b.4 — Consistent fork snapshot: PTE, VMA and SHM
+
+**Status: pending.**
+
+Deliverables:
+- Define a consistent snapshot boundary for fork.
+- Coordinate page-table cloning with VMA metadata cloning.
+- Ensure mappings cannot be inserted, removed or changed between the relevant snapshot operations.
+- Preserve backing-object references and mapping permissions.
+- Include shared-memory mappings and their metadata in the fork transaction.
+- Make failure rollback release all partially created page tables, VMAs and references.
+
+Exit gate:
+- Fork produces a self-consistent child address space.
+- Concurrent `CLONE_VM` mapping changes cannot produce mismatched PTE and VMA state.
+- Fork rollback passes memory-pressure and SMP tests.
+
+##### G1b.5 — Bind SysV SHM attachments to address_space
+
+**Status: pending.**
+
+Deliverables:
+- Move SysV SHM attachment bookkeeping from TCB to `address_space_t`.
+- Make attachment ownership follow the address-space lifecycle.
+- Preserve correct fork inheritance and segment attachment counts.
+- Ensure `CLONE_VM` threads do not create duplicate process-level attachments.
+- Make detach, exec and final address-space destruction release attachments correctly.
+- Preserve IPC_RMID deferred destruction semantics.
+
+Exit gate:
+- SHM attachment lifetime follows the owning address space.
+- Fork, `CLONE_VM`, exec and process exit preserve correct `nattch` accounting.
+- IPC_RMID releases a segment only after its final attachment disappears.
+
+##### G1b.6 — Exec, reaper and VM edge-case closure
+
+**Status: pending; some lifecycle call sites were touched by G1b.1, but this stage's complete audit and edge-case closure have not been performed.**
+
+Deliverables:
+- Complete execve address-space replacement semantics.
+- Audit zombie reaping and final TCB reference release.
+- Ensure old and new address spaces cannot be confused during exec.
+- Verify VMA cleanup and backing-object release on every exit path.
+- Audit mixed-range MAP_FIXED, partial munmap, mprotect, MADV_DONTNEED, page-cache writeback and SysV SHM unmap rules.
+- Remove obsolete lifecycle compatibility code.
+
+Exit gate:
+- No address-space, PML4, VMA or backing-object leaks across process lifecycle operations.
+- Exec, exit, reaping and VM edge-case regression tests pass.
+- SMP and memory-pressure tests pass.
+
+#### G1b overall exit gate
+
+G1b is complete only when all six implementation stages are implemented and verified. Passing the G1b.1/G1b.2 host tests validates the scoped ownership contracts but does not satisfy the overall G1b gate.
+
+Required final checks:
+- Clean x86_64 kernel build after the complete G1b patch series.
+- Dedicated address-space refcount and lifecycle tests, including runtime final-release behavior.
+- Fork and `CLONE_VM` regression tests.
+- mmap, munmap and mprotect regression tests.
+- SHM fork, detach and IPC_RMID tests.
+- Exec and zombie-reaper lifecycle tests.
+- SMP testing, including concurrent VMA operations and address-space teardown/TLB invalidation.
+- No unresolved old TCB-owned VMA metadata or PML4 ownership paths; the temporary `TCB::pml4_phys` mirror must be removed by G1b.3.
+- The unrelated FS-stage test failure must remain tracked separately and must not be used as evidence for or against G1b without a demonstrated dependency.
 
 #### G1c — Kernel-managed shared surface object
 
@@ -229,7 +361,7 @@ G4 and G5 may be developed in parallel after the protocol and ownership contract
 
 Risks:
 - A stale VMA or SHMEM ID can turn a normal page fault into a use-after-free unless backing references are held across the entire fault operation.
-- `CLONE_VM` currently lacks a single shared VMA-list owner/lock; fixing fork alone does not fix this.
+- G1b.2 moves the VMA-list head and lock into `address_space_t` for `CLONE_VM` sharing. The targeted host test verifies the metadata aliasing model, but source-wide lock coverage, lock ordering and SMP interactions still require kernel-level validation.
 - SysV SHM has its own attachment accounting and must not be conflated with anonymous SHMEM.
 - Holding spinlocks across allocation, VFS I/O, PMM operations or other potentially blocking work can deadlock or cause excessive interrupt latency; new code should keep expensive work outside object/list locks.
 - Shared-surface revocation and client exit must account for both server and client mappings.
@@ -239,7 +371,7 @@ Deliberate non-goals for G1a:
 - New generic userspace IPC transport or GUI capability ABI (G2).
 - Rewriting the current Rust renderer or desktop.
 - Removing `kernel/gui/` before the userspace replacement passes the end-to-end gate.
-- Claiming SMP correctness from a successful single-CPU boot alone.
+- Claiming SMP correctness from a successful single-CPU boot or host-side metadata test alone.
 
 ## 7. Overall completion criteria
 

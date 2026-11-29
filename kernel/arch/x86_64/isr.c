@@ -15,7 +15,8 @@
 #include "kernel/proc/signal.h"
 #include "kernel/proc/usercopy.h"
 #include "kernel/mm/vma.h"
-#include "kernel/mm/vma.h"
+#include "kernel/mm/aspace.h"
+#include "kernel/lib/spinlock.h"
 #include "kernel/lib/kprintf.h"
 #include "kernel/lib/assert.h"
 #include "kernel/lib/bsod.h"
@@ -323,20 +324,43 @@ void isr_handler(struct registers *r) {
                 }
             }
         }
-        /* WR-2 click-hang: dump the faulting thread's VMA list so an
+                /* WR-2 click-hang: dump the faulting thread's VMA list so an
          * unresolved user #PF names which region (and which gap) CR2
-         * landed in.  Bounded to the first 48 VMAs. */
+         * landed in. Bounded to the first 48 VMAs. */
         if (from_user && r->int_no == 14) {
             tcb_t *ft = sched_current();
-            if (ft) {
-                int vn = 0;
-                for (vma_t *v = ft->vma_list; v && vn < 48; v = v->next, vn++)
-                    kprintf("[vma] %016llx-%016llx %c%c%c\n",
-                            (unsigned long long)v->va_start,
-                            (unsigned long long)v->va_end,
-                            (v->flags & VMA_READ)  ? 'r' : '-',
-                            (v->flags & VMA_WRITE) ? 'w' : '-',
-                            (v->flags & VMA_EXEC)  ? 'x' : '-');
+
+            struct {
+                uint64_t start;
+                uint64_t end;
+                uint32_t flags;
+            } vma_snapshot[48];
+
+            int vn = 0;
+
+            if (ft && ft->aspace) {
+                address_space_t *as = ft->aspace;
+                uint64_t vf = spinlock_acquire_irqsave(&as->vma_lock);
+
+                for (vma_t *v = as->vma_list; v && vn < 48; v = v->next) {
+                    vma_snapshot[vn].start = v->va_start;
+                    vma_snapshot[vn].end = v->va_end;
+                    vma_snapshot[vn].flags = v->flags;
+                    vn++;
+                }
+
+                spinlock_release_irqrestore(&as->vma_lock, vf);
+            }
+
+            for (int i = 0; i < vn; i++) {
+                uint32_t flags = vma_snapshot[i].flags;
+
+                kprintf("[vma] %016llx-%016llx %c%c%c\n",
+                        (unsigned long long)vma_snapshot[i].start,
+                        (unsigned long long)vma_snapshot[i].end,
+                        (flags & VMA_READ)  ? 'r' : '-',
+                        (flags & VMA_WRITE) ? 'w' : '-',
+                        (flags & VMA_EXEC)  ? 'x' : '-');
             }
         }
 

@@ -65,7 +65,8 @@ tied to the tree.
 | Physical memory manager | ✅ | Bitmap over 4 KiB frames from the `boot_info_t` memmap (BIOS E820 / UEFI memory map). |
 | Virtual memory manager | ✅ | Adopts and extends the bootloader's page tables through HHDM. |
 | Kernel heap | ✅ | First-fit allocator with coalescing. |
-| Per-process PML4 | 🧪 | Implemented for spawned user processes. |
+| Per-process PML4 | 🧪 | Implemented for spawned user processes. `TCB::pml4_phys` remains a temporary non-owning scheduler mirror; its removal belongs to G1b.3. |
+| Address-space object + VMA metadata (G1b.1–G1b.2) | ✅ | `address_space_t` owns the PML4 root and its reference count. VMA metadata (`vma_list`, `vma_lock`, `mmap_next`) is owned by the address-space object. Threads sharing an address space share this metadata; independent address spaces retain separate metadata. Host test `./build/test_aspace` passes 9/9 cases. Fork snapshot consistency, SysV SHM attachment ownership, and remaining exec/reaper lifecycle work are deferred to G1b.4–G1b.6. |
 | Copy-on-write | ✅ | `fork` via `paging_clone_user_space()` performs mark-and-share COW: page-table pages are copied, writable user frames are shared (write-protected in both parent and child) via `PAGE_FLAG_COW`; first write triggers `paging_handle_cow_fault()` to copy. PMM refcount (reference counting for shared frames) is implemented in `pmm.c`. |
 | User pointer validation | 🧪 | `validate_user_range`, `copy_from_user`, `copy_to_user` use a #PF fixup path so TOCTOU/unmap during copy returns an error instead of panicking. |
 | User ELF segment permissions / NX | ✅ | User linker emits page-aligned RX/R/NX/RW/NX `PT_LOAD` segments; `elf_load()` maps `PF_W` only as writable and applies `PAGE_FLAG_NO_EXEC` to non-`PF_X` segments. User stacks are writable+NX with guard pages left unmapped. `/elfperm` + `test_elf_permissions.sh` cover write-to-text and execute-from-data faults. |
@@ -87,7 +88,7 @@ tied to the tree.
 | `execve` | 🧪 | Replaces current address space, simplified. |
 | `wait4` / `wait` | 🧪 | Yield-polling, no precise child PID semantics. |
 | SA_RESTART syscall restarting | 🧪 | Restartable blocking syscalls save restart metadata on `-EINTR` and are transparently re-dispatched from `sigreturn` when the handler was installed with `SA_RESTART`; signal frames preserve FPU/SSE state via `FXSAVE`/`FXRSTOR`. |
-| Thread/process reaping | ✅ | Dead TCBs/stacks are deferred-reaped from a safe stack via `thread_reap_zombies()` called every PIT tick. User address spaces are **refcounted** (`kernel/mm/aspace.{c,h}`, RESIDUE3 C2): clone(CLONE_VM)/fork/spawn take a reference on the PML4 root, execve moves it, and the LAST owner frees the page tables with `paging_free_address_space()` — so a thread group's space outlives whichever member dies first. Every zombie is reaped, including pthreads (which have no waiter at all: `pthread_join` synchronises on the clear_tid futex, not on `wait()`) and orphans adopted by PID 1. COW shared frames use the PMM refcount. Boot log, `-smp 4` with a 4-thread group: `[thread] reaped 'pthread' (tid 9, 0 frames, aspace refs 4)` … `[thread] reaped '/tests/fpustress' (tid 8, 1046 frames, aspace refs 0)`; pinned by `test_aspace_refs.sh`. |
+| Thread/process reaping | ✅ | Dead TCBs/stacks are deferred-reaped from a safe stack via `thread_reap_zombies()` called every PIT tick. User address spaces are **refcounted** (`kernel/mm/aspace.{c,h}`, RESIDUE3 C2): `address_space_t` owns the PML4 root; CLONE_VM siblings share the address-space object by reference, while independently created address spaces own separate objects. `execve` replaces the current address-space ownership, and the LAST owner frees the page tables with `paging_free_address_space()` — so a thread group's space outlives whichever member dies first. Every zombie is reaped, including pthreads (which have no waiter at all: `pthread_join` synchronises on the clear_tid futex, not on `wait()`) and orphans adopted by PID 1. COW shared frames use the PMM refcount. Boot log, `-smp 4` with a 4-thread group: `[thread] reaped 'pthread' (tid 9, 0 frames, aspace refs 4)` … `[thread] reaped '/tests/fpustress' (tid 8, 1046 frames, aspace refs 0)`; pinned by `test_aspace_refs.sh`. |
 | Per-process FD tables | 🧪 | Each TCB has its own FD table; `fork` shallow-copies entries. Lifetime/inheritance semantics remain simplified. |
 
 ## Filesystems
@@ -119,7 +120,7 @@ tied to the tree.
 | Directory/path ops | ✅/🧪 | `listdir`, `mkdir`, `rmdir`, `unlink`, `rename`, `truncate`, `stat`. |
 | Networking | 🧪 | DNS with cache+failover+CNAME (X3), ping, legacy TCP calls and process-owned socket-style syscalls; IPv4 fragment reassembly (X4) feeds oversized UDP/TCP datagrams to the normal path. |
 | GUI | ✅/🧪 | `SYS_GUI_CALL` (200), `SYS_GUI_EVENT` (201), `SYS_GUI_THEME` (202). v2.0 theme engine, icons, notifications, snap, context menus. |
-| Memory syscalls | 🧪 | `brk` implemented. `mmap`/`munmap` support eager private anonymous mappings and eager private file-backed reads. |
+| Memory syscalls | 🧪 | `brk` implemented. `mmap`/`munmap` support eager private anonymous mappings and eager private file-backed reads. VMA metadata (`vma_list`, `vma_lock`, `mmap_next`) is owned by `address_space_t` (G1b.2). Lazy and shared mapping semantics are not implemented by this ownership change. |
 | Sockets | 🧪 | AF_INET/SOCK_STREAM handles include `socket`, `connect`, `send`, `recv`, `close`, plus server-side `bind`, `listen`, and `accept` (`305..307`). AF_INET/SOCK_DGRAM supports `sendto=44` and `recvfrom=45`. |
 | Power / reboot | ✅ | `SYS_REBOOT` (612, OTA O2): `fs_cache_sync` then the 8042 reset pulse, receipts `[reboot] SYS_REBOOT: flushing filesystems` / `[reboot] pulsing 8042 reset`; an ignored pulse halts loudly. Under QEMU without `-no-reboot` one serial log carries both boots — the OTA second-boot leg. |
 | Entropy (`getentropy`/`getrandom`) | ✅ | INTERNET_PLAN N0. ChaCha20 CSPRNG (`kernel/rng_core.h`, RFC 8439) seeded from RDSEED/RDRAND when present, else an interrupt-timing jitter pool stirred on every IRQ. Fails closed: `getentropy` returns `-ENOSYS` and `getrandom` blocks (or `EAGAIN` with `GRND_NONBLOCK`) until real entropy exists; estimated entropy logged at boot. Host RFC-vector + 1 MiB statistics tests, QEMU gate `test_rng.sh`. |
@@ -395,10 +396,10 @@ recurs: guest-time TD waits).
 
 ## Highest-priority gaps
 
-1. Harden address-space teardown for future SMP/TLB-shootdown support.
+1. Complete G1b.3–G1b.6: migrate scheduler/paging/ELF/syscall consumers from the temporary `TCB::pml4_phys` mirror; make fork snapshots coherent across PTE/VMA/SHM; move SysV SHM attachment bookkeeping into `address_space_t`; and close exec/reaper lifecycle edge cases. G1b.1–G1b.2 are implemented and `./build/test_aspace` passes 9/9. SMP/TLB-shootdown hardening remains a separate validation requirement.
 2. Audit remaining kernel-internal callers and expand fault-recovering uaccess tests.
 3. USB: U0–U7 and U9 are done and the fabricated data is gone (see [`docs/usb.md`](usb.md)). What remains is U8 — locking the event ring so the IRQ handler can drain it, then MSI/MSI-X — plus IRQ chaining in the kernel, which xHCI currently breaks for e1000 on a shared line.
 4. Make scheduling SMP-aware or explicitly keep APs disabled in normal configs.
-5. Grow `mmap` into lazy/shared VMAs and add broader file-backed sharing tests.
+5. Extend `mmap` beyond eager private mappings: add lazy/shared VMAs and broader file-backed sharing tests. G1b.2 centralizes VMA metadata but does not implement lazy/shared mapping semantics.
 6. Tighten FD inheritance/lifetime semantics around `fork`, `execve` and process exit.
 7. Expand shared/lazy VMAs and add guard pages around additional heap/stack regions.

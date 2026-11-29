@@ -1102,9 +1102,9 @@ void kmain(boot_info_t *boot_info) {
 
     /* RESIDUE3 C2: the two accounting receipts the phase owes.  The heap's
      * large-page census prints what ORDER the kernel allocations actually
-     * use (and the 1 GiB refusal as a number), and the address-space table
-     * prints its live census so "every zombie was reaped" is a boot line
-     * rather than a reading of the code. */
+     * use (and the 1 GiB refusal as a number), and the address_space object
+     * counters print the live/refcount census so "every zombie was reaped"
+     * is a boot line rather than a reading of the code. */
     kheap_largepage_report();
     kprintf("[aspace] live %llu, shared %llu, last-puts %llu, double-puts %llu, "
             "untracked %llu; zombies queued %llu, reaped %llu\n",

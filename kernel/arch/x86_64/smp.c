@@ -328,9 +328,17 @@ uint32_t smp_get_cpu_count(void) {
 }
 
 uint32_t smp_get_schedulable_cpu_count(void) {
-    /* SMP step 3.2: every online CPU runs the full scheduler (its own run
-     * queue, its own per-CPU syscall/TSS state, its own LAPIC timer tick),
-     * so the load balancer may place threads anywhere. */
+    /*
+     * APs without a calibrated LAPIC timer cannot run the scheduler:
+     * they have no periodic tick to leave the idle loop and dispatch
+     * queued threads. Keep scheduling on the BSP in that case.
+     */
+    if (cpus_online <= 1)
+        return cpus_online;
+
+    if (lapic_timer_get_bus_hz() == 0)
+        return 1;
+
     return cpus_online;
 }
 

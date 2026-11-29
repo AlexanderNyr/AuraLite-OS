@@ -2,6 +2,25 @@
 
 All notable changes to AuraLite OS. Dates are ISO 8601 (Europe/Moscow local).
 
+## [G1b.1 & G1b.2 — GUIMODERN address_space ownership] (2026-11-29)
+
+### Changed
+- Centralized user address-space reference ownership in `address_space_t`; removed the duplicate PML4-keyed `aspace_get/put/refs` reference table and routed address-space lifetime through object references.
+- Moved VMA-list metadata, its lock and the mmap allocation cursor from TCB-owned state into `address_space_t`, so threads sharing an address space also share one VMA metadata/allocator owner.
+- Kept `TCB::pml4_phys` temporarily as a non-owning compatibility mirror for scheduler/procfs consumers; removing it belongs to G1b.3.
+- Split G1b into G1b.1–G1b.6 so address-space lifecycle, VMA ownership, scheduler migration, coherent fork snapshots, SysV SHM attachment ownership and exec/reaper closure have separate review gates.
+- Expanded the existing `test_aspace.c` instead of creating a separate test target. The test now covers address-space reference accounting/diagnostics and the VMA-list, lock and mmap-cursor ownership/aliasing model.
+
+### Validation
+- `./build/test_aspace` builds and runs successfully: **9/9 tests passed, 0 failed** (2026-11-29).
+- The host test validates caller-owned address-space object initialization, reference transitions, put snapshots/diagnostics, independent per-address-space metadata, shared metadata through a common `CLONE_VM` address-space pointer, and independent metadata for separate address spaces.
+- The host test intentionally uses stack-owned VMA records and `address_space_put()`; it does not exercise slab-backed VMA operations, the runtime `address_space_release()` destructor, actual mmap syscalls, SMP scheduling/locking, page-table teardown or QEMU process-lifecycle behavior.
+- The x86_64 kernel build and targeted G1a tests pass as previously recorded. The broader suite's unrelated FS-stage failure remains tracked separately and is not attributed to G1a/G1b without dependency evidence.
+
+### Follow-up
+- Continue with G1b.3–G1b.6: scheduler/PML4 migration, consistent fork snapshot, SysV SHM attachment ownership, and complete exec/reaper/VM edge-case closure.
+- Add kernel-level regression coverage for actual VMA operations and mmap/munmap/mprotect paths, and verify address-space teardown and TLB invalidation under SMP/QEMU before declaring the overall G1b phase complete.
+
 ## [FSMODERN M6ae — CoW truncate tail and checked private-root publication] 2026-11-24
 
 GitHub HEAD rechecked `9e09e6b`, unchanged. Restore clean checkout with saved

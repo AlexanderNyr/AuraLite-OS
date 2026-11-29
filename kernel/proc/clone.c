@@ -1,10 +1,10 @@
 /* kernel/proc/clone.c — clone(2), arch_prctl(2), futex(2), tkill(2)  (P9)
  *
- * Real pthread support: do_clone() with CLONE_THREAD spawns a new task that
- * SHARES the caller's address space (same pml4_phys), runs on a caller-supplied
- * user stack, and (optionally) gets its own TLS base via CLONE_SETTLS.  The new
- * thread returns 0 from clone() in user mode, exactly like the main thread saw
- * a return value (the child PID) — mirroring fork()'s child trampoline.
+ * Real pthread support: do_clone() with CLONE_THREAD creates a task that
+ * shares the caller's address_space object, runs on a caller-supplied user
+ * stack, and (optionally) gets its own TLS base via CLONE_SETTLS.  The TCB's
+ * pml4_phys is only a temporary non-owning scheduler mirror until G1b.3.  The
+ * new thread returns 0 from clone() in user mode, like fork's child trampoline.
  */
 
 #include "kernel/proc/thread.h"
@@ -84,7 +84,7 @@ static void clone_thread_entry(void *arg) {
 int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
                  uint64_t ctid, uint64_t tls) {
     tcb_t *parent = sched_current();
-    if (!parent) return -EINVAL;
+    if (!parent->aspace) return -EINVAL;
 
     /* We only implement the thread-creation path (CLONE_VM|CLONE_THREAD).
      * fork()-style clone (no CLONE_VM) is handled by SYS_FORK already. */
@@ -121,12 +121,18 @@ int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
         return -ENOMEM;
     }
 
-    /* Threads SHARE the parent's address space.  RESIDUE3 C2: the shared
-     * PML4 is refcounted, so whichever member of the group is reaped LAST
-     * releases the page tables — not necessarily the non-pthread one. */
-    child->pml4_phys = parent->pml4_phys;
-    aspace_get(child->pml4_phys);
-    child->parent    = parent;
+    /* The parent is currently executing and therefore owns a live reference.
+     * Take the child's sole address_space reference before publishing either
+     * pointer in the unpublished TCB. */
+    address_space_t *shared_aspace = parent->aspace;
+    if (address_space_get(shared_aspace) != 0) {
+        (void)thread_abort_unstarted(child);
+        if (rflags & 0x200ULL) __asm__ volatile ("sti" ::: "memory");
+        return -ESRCH;
+    }
+    child->aspace = shared_aspace;
+    child->pml4_phys = shared_aspace->pml4_phys; /* G1b.3 scheduler mirror */
+    child->parent = parent;
 
     /* User return frame: resume at the clone call site, on the new stack.
      * Q12: callee-saved user registers snapshot (see thread.h). */
@@ -186,6 +192,15 @@ int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
     if (!parent->sh_brk) {
         parent->sh_brk = kmalloc(sizeof(struct sh_brk));
         if (!parent->sh_brk) {
+            address_space_t *dead_as = child->aspace;
+            child->aspace = NULL;
+            child->pml4_phys = 0;
+            (void)address_space_release(dead_as, NULL);
+            child->parent = NULL;
+            int abort_rc = thread_abort_unstarted(child);
+            if (abort_rc != 0)
+                kprintf("[clone] FATAL: failed to abort incomplete pthread "
+                        "(rc=%d)\n", abort_rc);
             if (rflags & 0x200ULL) __asm__ volatile("sti" ::: "memory");
             return -ENOMEM;
         }
@@ -198,19 +213,12 @@ int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
     child->brk = parent->sh_brk->brk;   /* private snapshot, kept coherent */
     child->persona = parent->persona;   /* LX_COMPAT L1: threads inherit
                                          * the process's number map */
-    child->mmap_next = parent->mmap_next;
-    /* W32A-11: CLONE_VM means one address space, so the child must see the
-     * parent's VMAs.  The thread stacks are lazy mmap regions; without this
-     * the first demand-zero fault below the clone seed page (any call deeper
-     * than ~4 KB — observed: 7zFM's worker thread dying in GetModuleFileNameW
-     * at stack_base+0x18f4, error 0x6, no VMA found) kills the thread.  The
-     * list is SHARED, not copied: inserts made by the parent before the
-     * clone are visible to the child (the stack case).  Inserts the child
-     * itself makes land in its own field and do not propagate back — the
-     * known, documented residue; personality threads only ever need the
-     * parent's regions.  The reap path guards against a shared-list free
-     * (see thread.c is_pthread check). */
-    child->vma_list = parent->vma_list;
+    /* W32A-11: CLONE_VM shares one address_space object, so every sibling
+     * sees the same VMA list and mmap allocator state.  This is required for
+     * lazy thread-stack faults: mappings inserted by either the parent or a
+     * child are visible to the whole thread group.  address_space::vma_lock
+     * serializes those updates; the list is freed only when the final TCB
+     * drops its address_space reference. */
     for (int i = 0; i < VFS_PATH_MAX && parent->cwd[i]; i++) child->cwd[i] = parent->cwd[i];
 
     /* CLONE_SETTLS: record the thread's TLS base.  It becomes FS.base at
