@@ -71,6 +71,10 @@ static int power_flush(void *ctx) {
 }
 static void lose_power(void) {
     armed = 0;
+    /* A real power loss destroys all threads/open leases and resets BSS.
+     * longjmp may abandon exclusive init or sync: reset only in this reboot model,
+     * never as an ordinary-remount escape hatch. */
+    __atomic_store_n(&aurafs_open_admission.state, 0, __ATOMIC_RELAXED);
     memcpy(disk, stable, sizeof(disk)); /* discard ALL unpersisted writes */
     memset(dirty, 0, sizeof(dirty));
     bc_init(); /* discard filesystem cache too; no clean unmount */

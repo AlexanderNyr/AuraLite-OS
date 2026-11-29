@@ -2,6 +2,176 @@
 
 All notable changes to AuraLite OS. Dates are ISO 8601 (Europe/Moscow local).
 
+## [FSMODERN M6ae — CoW truncate tail and checked private-root publication] 2026-11-24
+
+GitHub HEAD rechecked `9e09e6b`, unchanged. Restore clean checkout with saved
+M6ac cumulative + M6ad incremental (ad cumulative absent after workspace
+restore); save prerequisite index/patch. Upstream GUI preserved, no commit/push.
+
+Fix M6ad's reproduced partial-shrink/grow old-byte resurfacing. Walk ORIGINAL
+metadata tree; cutoff=min(old_size,new_size). Drop extents beyond cutoff and
+zero partial cutoff tail in a NEW CoW data block/extent. Never overwrite shared
+data: OLD snapshot bytes remain intact. Growth also sanitizes pre-fix hidden
+tail on the file being truncated, not a mount-time migration or volume scan.
+All edits, including inode, accumulate on private root; publish live root and
+sizes only after checked success. Failures may consume cursor/cache/media:
+no cursor rollback, orphan reclaim, no-write-on-error or persistence atomicity
+claim. No disk-format or userspace/kernel callback ABI change.
+
+New truncate-only checked walk refuses read/bad type/item bounds/depth/step/OOM
+failures; propagates CoW remove/insert/data errors. Bounded to8 frames and
+4194304 loop steps, ~33KiB heap, not recursive node arrays on kernel stack.
+Unrelated legacy tree_visit behavior unchanged. Not a full fsck/auth/namespace/
+lifetime proof. Old M6ac/M6ad late-pause tests now pause on second forwarded
+cache queue and require live root STILL unchanged (intermediate publication
+is now forbidden). All earlier lifecycle exclusion claims retained.
+
+New legacy/v2 host suite:16 shapes incl partial/aligned/zero/sparse/multileaf,
+old+cut snapshots, remount, write-after-shrink gap and simulated pre-fix hidden
+tail;68 checked injected failures (20 cache-read +11 cache-write seams each
+format, OOM/ENOSPC each, late actual descendant-read failure each). Root/size/
+old bytes preserved, quiet retry. Cache faults are NOT backend power faults.
+Four controls (no zeroing/in-place/early publish/swallowed read) fail intended
+assertions. Restore exact real userspace SYS_TRUNCATE zero-extension assertion
+that FAILED M6ad, alongside shrink/missing-error/empty and O_TRUNC checks.
+Validation details: `docs/measurements/aurafs-m6ae-truncate-tail-2026-11-24.md`.
+
+No automatic repair of untouched old files: an old hidden tail may STILL be
+exposed by legacy sparse WRITE without a normalizing truncate first. This step
+fixes the truncate path and later writes after a SUCCESSFUL fixed shrink, not
+all old-volume write gaps. Full namespace/attributes/lookup/stat/readdir/OFD/
+ports/background/scratch ownership remains open. SAME phase, M6 IN PROGRESS,
+WEAK/reclaim OFF; no GC/reuse/migration/EXACT/speed/phase-closure claim.
+
+## [FSMODERN M6ad — VFS path-truncate lookup-to-stamp admission] 2026-11-24
+
+GitHub HEAD rechecked at `9e09e6b`, unchanged. Restored clean checkout and
+applied verified M6u–M6ac cumulative after persisted working directory lost
+.git and some source files. No commit/push; upstream GUI preserved.
+
+Close the specifically disclosed path-truncate lifecycle interval: acquire
+bounded mount-set guard BEFORE resolve_path, dispatch through matched held
+truncate callback (not recursive public AuraFS truncate), retain guard through
+successful vfs_stamp_modified and every normal error return. Actual production
+function is extracted to vfs_truncate_path.h and included at original location
+in vfs.c for exact host execution; lookup/error/time dependencies are modeled
+in host fixture, not the whole resolver. All kernel object variants depend on
+new header. No new ops field, disk/userspace ABI, permission/access policy or
+mount-table concurrency mechanism. Path no-hook EINVAL behavior preserved;
+missing ops now EINVAL instead of dereference. Nonhook filesystems keep public
+callback/error normalization; timestamp only on zero return.
+
+Legacy/v2 forced pauses inside modeled lookup, real late truncate cache queue,
+real early read failure and post-driver timestamp seam. No snapshot/OFD owners:
+operation guard alone excludes remount. Busy preserves known state/cache/IO
+and refuses path call before lookup. Quiet retry/remount, fallback/errors and
+three failing controls cover bypass, premature drop before stamp and recursive
+public route. Actual SYS_TRUNCATE guest tests shrink, missing-path error/unwind and empty
+file via a still-open descriptor. Initial guest zero-extension assertion FAILED:
+partial shrink then growth exposes old bytes; reproduced with saved M6ac driver
+on legacy/v2. Known inherited defect, NOT fixed or certified here. Removed that
+semantic assertion from lifecycle gate and replaced with missing-path unwind;
+first failed log/reproducer retained, no arbitrary zero-fill claim. Initial timestamp-pause fixture accidentally
+stopped at earlier IO; corrected by arming that pause ONLY in stamp seam, then
+reran positive/sanitizer/control tests. Production behavior not altered for it.
+
+M6 remains IN PROGRESS, WEAK/reclaim OFF. Raw namespace/attributes/stat/readdir,
+lookup callers outside protected open/path-truncate, dynamic mounts and full
+OFD/port/background/shared-scratch ownership remain open. Existing incremental
+truncate roots and weak traversal/drop error propagation unchanged: no new
+atomicity/rollback, arbitrary-fault fail-closed mutation or safe reclaim claim.
+Evidence: `docs/measurements/aurafs-m6ad-path-truncate-2026-11-24.md`.
+
+## [FSMODERN M6ac — direct truncate and admitted O_TRUNC dispatch] 2026-11-24
+
+GitHub HEAD rechecked at `9e09e6b`; continuation on ported M6u–M6ab, preserving
+GUI code/plan and the documented residue metadata repair. No commit/push.
+Public AuraFS .truncate takes exclusive lifecycle admission before vnode
+validation through extent edits, inode and size updates; every normal return
+releases. NULL vnode now fails safely. Busy precedes all body/cache/device
+access. Internal kernel vfs_ops adds optional truncate_open callback for use
+ONLY under its acquired open lease, not recursive exclusive acquisition.
+
+VFS-open now passes its stack guard context into the body. O_TRUNC helper
+requires vnode ops in the exact acquired set before invoking truncate_open;
+missing/mismatched/ended guard fails EINVAL. Registration of a held callback
+without paired open hooks fails/unwinds. Other drivers retain public truncate
+fallback (including old no-hook no-op). Guard context is a TRUSTED kernel
+contract, not caller authentication/epoch validation; directly calling a held
+callback or forging/copying stale context is unsupported. Header dependencies
+force kernel/test vfs_ops consumers to rebuild. No userspace/disk ABI change.
+
+Host legacy/v2 tests actual public and guarded-open truncate at first backend
+metadata read (normal/error) and late cache-write queue after an intermediate
+root has already changed, including no-persistent-owner remount exclusion.
+Verify full gate lifetime, busy state/cache/output preservation, old snapshots,
+OFD handoff/retry and quiet remount. Fake-driver tests cover dispatch/fallback,
+malformed pairs, wrong/empty/ended guards and error unwind. Three controls
+(bypass, early drop, wrong dispatch) fail intended assertions. Initial test
+assumed queue #2 implied root publication; leaf+parent edits invalidated that
+assumption. Late pause now keys on actual root transition, not queue count.
+
+This does NOT make truncate transactional: intermediate roots already publish
+and existing tree-visit/drop error propagation remains weak. Admitted errors
+can partially mutate state/cache/media; no rollback or new fail-closed truncate
+claim. Admission is only exclusion among covered operations. Raw namespace/
+attributes/lookup/stat/readdir, VFS/OFD/port/background lifetimes remain open.
+
+Add REAL userspace O_TRUNC gate: read-only flag preserves old payload, writable
+O_TRUNC succeeds under open lease and returns empty file, later write works.
+Guest sequential direct-busy seam too. Full validation in M6ac evidence.
+No format/retirement/reuse/GC/migration/repair/EXACT/speed claim. SAME lifecycle
+phase, M6 IN PROGRESS, WEAK/reclaim OFF.
+Evidence: `docs/measurements/aurafs-m6ac-truncate-admission-2026-11-24.md`.
+
+## [FSMODERN M6ab — exclusive VFS-open handoff] 2026-11-24
+
+GitHub advanced to `9e09e6b` (GUI modernization merge); M6u–M6aa are NOT in
+that HEAD. Port the delivered cumulative prerequisites onto this new base.
+Only CHANGELOG application conflicted: retain upstream GUI entry, insert the
+prior FSMODERN entries before M6t. Other prerequisites apply cleanly, including
+Makefile around upstream's change. Keep GUI source/tests/plan unchanged. No
+assistant commit/push. New cumulative is for 9e09e6b, not old f419689.
+
+First full unit run on new HEAD stops at upstream residue ratchet: new GUI
+plan's two harvested marker lines lack a baseline pin. Reproduce on pristine
+9e09e6b; register GUIMODERN_PLAN.md 2 AND ledger note naming the weak-hardware
+criterion and handoff/recovery deliverable. No debt rows closed/reclassified,
+GUI plan/source untouched, checker unchanged; its mutation selftest passes.
+Rerun full unit/sanitizers; do NOT count the first stopped run as green.
+
+AuraFS open_enter/open_leave now acquire/release EXCLUSIVE lifecycle admission,
+not a shared reader lease. Hold the existing full VFS wrapper interval before
+lookup through body error or OFD vnode-ref publication. Second/concurrent/
+nested open refuses EBUSY before its body; previously two admitted opens could
+race scratch and raw create/truncate/settimes callbacks. No nested public
+.read/.write/.sync acquisition is introduced; the current open body still uses
+its existing raw callbacks. This is a prerequisite, NOT raw-hook admission.
+
+Conservative ALL-hooked-mount scope remains: unrelated opens may conflict too.
+No queuing, fairness, POSIX-blocking-open or progress claim. Boot mount table
+must stay stable. Identical ops+data pairs deduplicate; distinct fs_data aliases
+of singleton AuraFS share one gate, fail EBUSY and unwind rather than nesting
+an exclusive lease. No support for multi-instance AuraFS implied. Reader
+primitive stays for tests/other uses, but public AuraFS open no longer uses it.
+
+Host exact VFS guard + real create/truncate/settimes pauses before modeled OFD
+publication, legacy/v2; second/nested/unrelated open denied before body, all
+lifecycle refusals preserve known state/cache/output and zero extra I/O.
+Resume/ref handoff, retry and quiet remount pass. Shared-lease and early-release
+mutants fail the BEHAVIORAL second-open assertion, not just a gate-bit check.
+Update inherited guard tests for exclusive state and singleton-alias refusal.
+Guest sequential second-open refusal receipt; hardened btrfs requires two.
+Validation on new GUI HEAD in evidence; host OFD/permissions are modeled, not
+actual concurrent kernel VFS execution. M6ab adds no vfs_ops fields; prior
+M6v hook-layout change still requires full consumer rebuild.
+
+Raw truncate/namespace/attributes/lookup/stat/readdir and port/background paths
+outside VFS-open still require external serialization; no complete shared-
+scratch/OFD/pointer proof or reclaim. No format/migration/repair/EXACT/speed
+claim. SAME lifecycle phase, M6 IN PROGRESS, WEAK/reclaim OFF.
+Evidence: `docs/measurements/aurafs-m6ab-open-exclusive-2026-11-24.md`.
+
 ## [Fixed — GUI migration prerequisites (G1a)] 2026-11-28
 
 - Fixed SHMEM backing preservation when cloning VMAs across `fork()`.
@@ -11,6 +181,252 @@ All notable changes to AuraLite OS. Dates are ISO 8601 (Europe/Moscow local).
 - Updated `MAP_POPULATE` to reuse the regular VMA page-fault path.
 - Improved deferred SHMEM object destruction so cached frames remain alive while references or mappings still exist.
 - Fixed the host-side VMA unit-test configuration by separating VMA tests from the kernel SHMEM implementation and providing isolated SHMEM mocks.
+
+## [FSMODERN M6aa — driver CoW-write lifecycle admission] 2026-11-24
+
+GitHub HEAD rechecked at `f419689`; local continuation on M6u–M6z, no assistant
+commit/push. After M6z continue suffixes with M6aa (same M6 lifecycle phase).
+Driver .write acquires exclusive lifecycle admission BEFORE vnode/buffer
+validation, through private CoW data/edit staging, tree edits and live-root/
+size publication. Every normally returning success/error/zero result releases.
+Conflicts with init, open handoff, snapshot/audit/sync/read/write return EBUSY
+before body/cache/device access. Make NULL-vnode validation safe inside held
+body too. Other valid-call write semantics and on-disk/user ABI unchanged.
+
+Actual legacy/v2 write pauses at metadata before staging and old second-data
+read AFTER first new data append. Verify gate retained, live root/size still
+old, late append cursor already advanced, busy state/cache/input/report/token
+preserved and no EXTRA I/O. Include injected read errors, no-snapshot/no-OFD
+remount exclusion, exact OLD snapshot/NEW live bytes, retry/sync/quiet remount.
+NULL/directory/overflow/buffer/zero-count/ENOSPC exits release admission. Bypass
+and gate-drop-after-first-append controls fail intended assertions. Real cache
+unchanged: test extent spacing defeats premature forward prefetch.
+
+This is ONLY .write, not truncate/namespace/attributes or a whole VFS pwrite/
+append/page-cache/OFD-offset transaction. Those mutation hooks can run inside
+VFS-open's reader lease; blindly adding a nested exclusive gate would reject
+its own open. They still need separate admission/ownership design and external
+serialization. Raw pointer validity before .write and VFS metadata updates
+afterward remain caller-owned. An admitted failed write can consume cursor,
+queue unreachable blocks or change cache/media: NO allocation/IO rollback or
+retirement/reuse promise. Only busy refusal is side-effect-free.
+
+Guest sequential busy-write seam added; hardened btrfs requires two new
+receipts. Full validation in M6aa evidence. No format/barrier/GC/reclaim,
+migration/repair/EXACT/speed claim. M6 and SAME lifecycle phase remain open,
+WEAK, reclaim OFF.
+Evidence: `docs/measurements/aurafs-m6aa-write-admission-2026-11-24.md`.
+
+## [FSMODERN M6z — driver file-read lifecycle admission] 2026-11-24
+
+GitHub HEAD rechecked at `f419689`; local continuation on M6u–M6y, no assistant
+commit/push. Driver .read now acquires exclusive lifecycle admission BEFORE
+vnode dereference/validation and holds through all metadata/data I/O, caller
+buffer copies and normal return. Excludes init, open handoff, snapshots,
+audit, checkpoint sync and another covered read. Conflict returns -EBUSY
+without touching vnode/output/cache/device; every admitted success/error/EOF
+releases. Snapshot's private read_at stays inside its existing exclusive body,
+not recursively routed through public .read. No I/O spinlock/fairness promise.
+
+Bounded legacy/v2 host evidence pauses ACTUAL read at metadata and second-data
+backend I/O, normal/error paths plus no-persistent-owner remount exclusion.
+Verify exact busy state/cache/token/report/output and zero extra I/O, deny
+other lifecycle operations/read, check copied prefix on admitted late error,
+retry and quiet remount. NULL/directory/buffer/zero-count/EOF/huge-count paths
+also release admission. Successful raw reads do not change disk/FLUSH counts.
+Bypass and release-between-chunks mutants fail intended assertions.
+
+Fixture correction: contiguous extents let cache prefetch hit data #2 before
+copy #1, invalidating an initial test timing assumption. Pad append allocation
+between extents (>2-block readahead), retaining actual unmodified cache code;
+now the second-data pause demonstrably has the first payload already copied.
+This padding is allocated/unreferenced space, NOT reusable free space.
+
+Driver hook boundary ONLY: raw vnode acquisition before entry and VFS atime
+updates after .read remain caller-owned. No stale-pointer repair, full VFS
+read/pread/mmap atomicity or whole-driver scratch proof. An admitted late read
+error can leave a copied prefix under the existing semantics; only EBUSY
+promises untouched output. Ordinary writes/lookup/stat/readdir/attribute/port/
+background paths still need external serialization. Guest sequential NULL-
+vnode busy-read seam and hardened two-receipt gate added; validation in evidence.
+No format/user ABI/retirement/reuse/GC/migration/repair/EXACT/speed claim.
+M6 and the SAME lifecycle phase remain open; WEAK, reclaim OFF.
+Evidence: `docs/measurements/aurafs-m6z-read-admission-2026-11-24.md`.
+
+## [FSMODERN M6y — checkpoint sync lifecycle admission] 2026-11-24
+
+GitHub HEAD rechecked at `f419689`; local continuation on M6u–M6x, no assistant
+commit/push. Driver checkpoint sync now takes exclusive lifecycle admission
+BEFORE mount/geometry checks or I/O and holds it through append-data flush,
+pre-FLUSH, candidate metadata guard, checkpoint queue/flush, post-FLUSH,
+backend readback, active-slot/generation update and diagnostic cleanup. Every
+normal success/error releases. Conflicts with init, VFS-open handoff,
+snapshots, audit or another sync return -EBUSY without driver/cache/device
+changes. No waiting queue, I/O spinlock or fairness promise.
+
+Important boundary: this is the DRIVER sync hook, not all of VFS fsync. VFS
+page_cache_flush runs BEFORE the hook and may already issue raw writes even
+when the hook later returns EBUSY. No syscall-wide zero-I/O or full mapped-page
+transaction claim. Existing routing propagates EBUSY; extend M3 test using
+actual vfsmount and transcribed VFS fsync body to check fsync/fdatasync EBUSY
+AND preceding page-cache flush calls. Ordinary raw reads/writes/lookup and
+background operations remain externally serialized.
+
+Host legacy/v2 tests pause ACTUAL sync in pre/post FLUSH and backend readback,
+for success/injected-I/O-failure paths, plus no-persistent-owner remount case.
+Check exact busy state/cache/counters, zero EXTRA I/O, denied other lifecycle
+operations, token/report preservation, no premature generation/slot update,
+error-unwind/retry and quiet remount bytes. Admitted failures may already have
+written a checkpoint: NO rollback or unchanged-media promise. Test validation,
+generation exhaustion and v2 OOM release too. Bypass and drop-after-pre-FLUSH
+negative controls fail intended assertions. Power-loss model already resets
+gate BSS on reboot; comment now includes abandoned sync frames too.
+
+Guest sequential sync-refusal seam; hardened btrfs requires two new receipts.
+Full validation in M6y evidence. No format/barrier/readback policy or user ABI
+change, no retirement/reuse/GC, migration, repair, EXACT or speed claim. M6
+and the SAME lifecycle phase remain open, WEAK, reclaim OFF.
+Evidence: `docs/measurements/aurafs-m6y-sync-admission-2026-11-24.md`.
+
+## [FSMODERN M6x — whole-audit lifecycle admission] 2026-11-24
+
+GitHub HEAD rechecked at `f419689`; local continuation on M6u+M6v+M6w, no
+assistant commit/push. Reachability audit now holds exclusive lifecycle
+admission from BEFORE validation/allocation/root collection through traversal,
+cleanup and success-only report publication. Excludes init, VFS-open handoff,
+snapshot APIs and other audits. Conflict returns -EBUSY before body execution
+or report/cache/device access. Every normal success/error releases admission.
+Inside the held audit use private snapshot_roots_held, NOT recursive public
+roots admission; registry stays protected after enumeration through last I/O.
+
+Legacy/v2 host test pauses ACTUAL audit backend reads before root collection
+and during live-root traversal, for success/read-fault paths. Checks unchanged
+report/token/registry/mount/cache, no EXTRA device I/O on refusal, denied
+init/open/snapshot/audit, then exact successful report fields or unchanged
+error output and corrected retry. Also test no-snapshot/no-OFD-owner case:
+audit admission alone refuses remount. OOM/NULL/unmounted/history-overflow
+errors release the gate. Bypass and early-drop-after-enumeration negative
+controls fail intended assertions. Initial success-report byte comparison
+exposed unspecified struct padding; compare success fields, preserving byte-
+exact sentinel checks for outputs that MUST remain untouched on failure.
+
+Sequential guest held-reader/exclusive busy-audit seam added; hardened btrfs
+requires two new receipts. Full unit/sanitizer/guest validation in evidence.
+No new on-disk format, userspace ABI, traversal policy, free-block certificate,
+retirement/reuse or migration. Still NOT all-operation exclusion: ordinary
+raw/port lookup/read/write/sync, background lifetimes and shared scratch need
+external serialization and further work. No I/O spinlock or fairness/SMP
+proof. WEAK, reclaim OFF; M6 and the SAME lifecycle phase remain open.
+Evidence: `docs/measurements/aurafs-m6x-audit-admission-2026-11-24.md`.
+
+## [FSMODERN M6w — snapshot lifecycle admission] 2026-11-24
+
+GitHub HEAD rechecked at `f419689`; local continuation on M6u+M6v, no
+assistant commit/push. Snapshot create/read/roots/release now take exclusive
+admission on the SAME BSS gate as init and VFS-open handoff. Protect the full
+validation/body/publication interval, not just the registry update; read holds
+admission across backend I/O. Conflict returns -EBUSY BEFORE token, output,
+registry, cache or device access. Every normal body success/error drops the
+gate. Snapshot calls exclude each other too; no I/O spinlock or new wait queue.
+
+Internal kernel API change: snapshot_release returns int, 0 for successful,
+NULL/stale/double release, -EBUSY with the handle and registration UNCHANGED.
+Callers must check and retain busy tokens for retry; never clear/discard the
+last live handle on refusal. Updated all existing call sites to check status;
+guest self-test uses reserved static token storage across a busy cleanup.
+No on-disk/userspace ABI or alias-ownership change: successful exact-alias
+release still invalidates every alias, roots enumeration adds no pin.
+
+Legacy/v2 host test pauses an ACTUAL snapshot_read in the backend (normal and
+read-fault paths), checks init/open/all snapshot API refusal, unchanged exact
+mount/registry/cache/output and zero extra device access, then resumes and
+checks OLD bytes, failure unwind, final alias release and quiet remount.
+Test errors/EOF/unmounted results also release admission. Negative controls
+for read-gate bypass and busy-release token erasure fail intended assertions.
+The latter exposed a test-oracle flaw (both compared aliases could be zeroed),
+fixed with an immutable original; final controls fail fast, not by timeout.
+Guest sequential seam checks both reader-held and exclusive-held refusal;
+hardened btrfs now requires two new receipts. Full validation in M6w evidence.
+
+This is NOT all-operation synchronization: raw/port paths, ordinary reads,
+writes/sync, reachability audit and shared scratch still require external
+serialization. No fairness/progress bound or kernel-SMP proof. Continue the
+same lifecycle phase; no retirement, GC/reuse, migration or repair. M6 remains
+IN PROGRESS, WEAK, reclaim OFF.
+Evidence: `docs/measurements/aurafs-m6w-snapshot-admission-2026-11-24.md`.
+
+## [FSMODERN M6v — VFS open-to-OFD admission handoff] 2026-11-24
+
+GitHub HEAD rechecked at `f419689`; local continuation on M6u, no commit/push.
+Add optional paired vfs_ops open_enter/open_leave hooks and a single-exit
+vfs_open wrapper. Acquire before parent/path/symlink lookup; keep admission
+through OFD vnode-ref publication or every body error. AuraFS shares a BSS
+atomic reader/exclusive gate with btrfs_init. Conflicting init/open returns
+-EBUSY, without waiting for other holders or holding a spinlock across I/O.
+The exclusive init wrapper releases on every normal mount success/failure;
+M6u's live-vnode/snapshot scan remains inside the exclusive region.
+
+Conservative v1 scope: acquire each distinct (ops, fs_data) hooked mount in
+boot-time stable table order, unwind on failure, release in reverse order.
+This covers cross-mount symlink resolution without a raw prelookup race, but
+unrelated/FIFO opens can delay remount or receive EBUSY too. No fairness or
+bounded CAS-retry guarantee. All vfs_ops consumers rebuild for the new internal
+layout; on-disk formats and userspace ABI unchanged.
+
+Host deterministic pthread handoff uses actual legacy/v2 lookup paused before
+first modeled OFD ref, then verifies busy remount, preserved state/cache and
+zero backend access. After handoff, M6u's vnode owner blocks init until release.
+Test exact wrapper unwind/dedup, hook errors, exclusive-open refusal, counter
+bounds and 100000 threaded admission attempts. OFD body is modeled here, NOT
+actual host execution of kernel vfs_open or kernel scheduler/SMP proof.
+Bypassing init admission fails the intended EBUSY assertion. Power-loss model
+now resets the gate's BSS on simulated reboot: longjmp can abandon an init
+frame; ordinary remount must NEVER reset the gate to force admission.
+Guest seam tests both admission directions; hardened btrfs requires two new
+receipts. Validation details and any skips/flakes are in the M6v evidence.
+
+NOT all-operation exclusion: raw lookup/vfsm_lookup/port open paths, snapshot
+mutation, in-flight raw reads/writes/sync and shared scratch still need external
+serialization and lifetime work. No root retirement, GC, reuse, migration or
+completed concurrency claim. WEAK, M6 IN PROGRESS, reclaim OFF.
+Evidence: `docs/measurements/aurafs-m6v-open-admission-2026-11-24.md`.
+
+## [FSMODERN M6u — remount admission for explicit lifetime owners] 2026-11-24
+
+GitHub HEAD is now `f419689` (user commit "M6a-M6t update"). Its full-index
+binary diff matches the delivered cumulative a–t patch exactly. This is a
+new incremental local patch on that commit; no assistant commit/push.
+
+Begin lifecycle/concurrency work: btrfs_init now returns -EBUSY BEFORE any
+reset/probe/cache access when ANY of the 64 vnode slots has an OFD vfs_refs
+pin or any of 32 snapshot registrations remains active. Include directories,
+unlinked/path-invalidated vnodes and slots with in_use false. Busy refusal
+preserves current mount, epochs/IDs, pool, registry, history and scratch.
+Release all owners before a quiescent actual mount attempt. Legacy and v2
+share this guard; format, ordinary I/O/sync, VFS ABI and allocation unchanged.
+
+This is NOT atomic admission against concurrent open/close/snapshot mutation.
+One atomic ref load does not close TOCTOU; callers still externally serialize
+all operations. Raw lookup pointers/other untracked lifetimes remain a gap.
+No spinlock around I/O, new blocking primitive, force-remount or userspace ABI.
+
+Host legacy/v2 EBUSY matrix checks exact state fingerprints, all pool slots,
+final snapshot/alias release, zero backend probes/reads/write-attempts/FLUSH
+and cache-counter changes, quiet retry and real failed-media mount semantics.
+Bypass and late-placement negative controls fail their intended assertions.
+Guest driver-seam self-test added with its own pins, not an actual userspace
+remount/open race. Existing snapshot-reset tests explicitly release pins first.
+Serial review exposed an old false-green btrfs harness: second destructive
+self-test hit existing fixtures while grep reused the first clean receipt.
+Clean only owned disposable fixtures; require two clean/lifecycle receipts
+and reject FAIL/INCONSISTENT. Final hardened btrfs 22/22 PASS (provisional
+weak-gate green not used). Full unit, both ASan/UBSan suites + 930 crash cases,
+M5, ISO, QEMU dual 19/19, real FD 12/12 and persistence 9/9 PASS. Registry
+249/width/plan/diff PASS; optional toolchain execution skips stay explicit.
+
+No retirement/reclaim, migration, repair, EXACT/concurrency or speed claim.
+WEAK, M6 IN PROGRESS; lifecycle/concurrency phase STARTED, not completed.
+Evidence: `docs/measurements/aurafs-m6u-remount-lifetimes-2026-11-24.md`.
 
 ## [FSMODERN M6t — v2 writable/publication remount envelope] 2026-11-24
 

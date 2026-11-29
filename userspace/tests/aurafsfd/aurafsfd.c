@@ -82,6 +82,27 @@ int main(void) {
     errno = 0; int missing = open(RENAMED, O_RDONLY);
     if (missing >= 0) close(missing);
     CHECK("names stay absent", missing < 0 && errno == ENOENT);
+    /* M6ac: real O_TRUNC must use the held callback, not recursively fail
+     * on AuraFS' exclusive open lease. Read-only O_TRUNC stays ignored. */
+    unlink("/data/m6ac-trunc");
+    fresh = open("/data/m6ac-trunc", O_CREAT | O_EXCL | O_RDWR, 0644);
+    CHECK("truncate fixture", fresh >= 0 && write(fresh, "TRUNC", 5) == 5 && close(fresh) == 0); fresh = -1;
+    fresh = open("/data/m6ac-trunc", O_RDONLY | O_TRUNC);
+    CHECK("readonly O_TRUNC preserves payload", fresh >= 0 && payload(fresh, "TRUNC") && close(fresh) == 0); fresh = -1;
+    fresh = open("/data/m6ac-trunc", O_RDWR | O_TRUNC);
+    CHECK("writable O_TRUNC under open lease", fresh >= 0 && fstat(fresh, &st) == 0 && st.st_size == 0 && payload(fresh, ""));
+    CHECK("write after O_TRUNC", write(fresh, "AFTER", 5) == 5 && payload(fresh, "AFTER") && close(fresh) == 0); fresh = -1;
+    /* M6ad: SYS_TRUNCATE must cover lookup through timestamp publication,
+     * dispatch to held truncate rather than recursively taking its gate. */
+    fresh = open("/data/m6ac-trunc", O_RDWR);
+    CHECK("path truncate shrink", fresh >= 0 && truncate("/data/m6ac-trunc", 2) == 0 && payload(fresh, "AF"));
+    /* M6ae: restore the exact shrink/grow assertion that failed in M6ad. */
+    char expanded[5] = {1, 1, 1, 1, 1};
+    CHECK("path truncate zero extension", truncate("/data/m6ac-trunc", 5) == 0 && lseek(fresh, 0, SEEK_SET) == 0 && read(fresh, expanded, 5) == 5 && !memcmp(expanded, "AF\0\0\0", 5));
+    errno = 0;
+    CHECK("path truncate missing unwind", truncate("/data/m6ad-missing", 0) < 0 && errno == ENOENT);
+    CHECK("path truncate empty", truncate("/data/m6ac-trunc", 0) == 0 && payload(fresh, "") && close(fresh) == 0); fresh = -1;
+    CHECK("truncate fixture cleanup", unlink("/data/m6ac-trunc") == 0);
     marker = open(MARKER, O_CREAT | O_EXCL | O_RDWR, 0644);
     CHECK("persist completion marker", marker >= 0 && write(marker, MARK, sizeof(MARK) - 1) == sizeof(MARK) - 1 && fsync(marker) == 0);
     CHECK("marker roundtrip", payload(marker, MARK));

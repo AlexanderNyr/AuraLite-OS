@@ -4604,7 +4604,7 @@ UNIT_TESTS   := $(BUILD_DIR)/test_glmath $(BUILD_DIR)/test_glstate \
                 $(BUILD_DIR)/test_w32_a16_layout_icon \
                 $(BUILD_DIR)/test_shell_ns \
                 $(BUILD_DIR)/test_fsformat \
-                $(BUILD_DIR)/test_fsbench $(BUILD_DIR)/test_bcache_m2 $(BUILD_DIR)/test_aurafs_m6 $(BUILD_DIR)/test_aurafs_power $(BUILD_DIR)/test_write_bounce \
+                $(BUILD_DIR)/test_fsbench $(BUILD_DIR)/test_bcache_m2 $(BUILD_DIR)/test_aurafs_m6 $(BUILD_DIR)/test_aurafs_open_gate $(BUILD_DIR)/test_aurafs_snapshot_gate $(BUILD_DIR)/test_aurafs_audit_gate $(BUILD_DIR)/test_aurafs_sync_gate $(BUILD_DIR)/test_aurafs_read_gate $(BUILD_DIR)/test_aurafs_write_gate $(BUILD_DIR)/test_aurafs_open_exclusive $(BUILD_DIR)/test_aurafs_truncate_gate $(BUILD_DIR)/test_aurafs_path_truncate $(BUILD_DIR)/test_aurafs_truncate_tail $(BUILD_DIR)/test_aurafs_power $(BUILD_DIR)/test_write_bounce \
                 $(BUILD_DIR)/test_fsync_m3 \
                 $(BUILD_DIR)/test_exfat_ntfs
 
@@ -7072,3 +7072,120 @@ test-integration-fast: iso
 
 # Convenience: run host unit tests AND QEMU integration tests.
 test: test-unit test-integration
+
+# M6v: optional open-handoff hooks change struct vfs_ops; rebuild ALL C/asm
+# producers/consumers, filtering out Rust archives. No compiler depfiles yet.
+$(filter $(BUILD_DIR)/%.o,$(KERNEL_OBJS) $(KERNEL32_OBJS) $(KERNELRV_OBJS) $(KERNELA64_OBJS)): kernel/fs/vfs.h kernel/fs/vfs_open_guard.h kernel/fs/aurafs_admission.h kernel/fs/vfs_truncate_path.h
+$(filter $(BUILD_DIR)/%,$(UNIT_TESTS)): kernel/fs/vfs.h
+$(BUILD_DIR)/kernel/fs/vfs.o: kernel/fs/vfs_open_guard.h
+$(BUILD_DIR)/kernel/fs/btrfs.o: kernel/fs/aurafs_admission.h
+$(BUILD_DIR)/test_aurafs_m6 $(BUILD_DIR)/test_aurafs_power: kernel/fs/aurafs_admission.h
+$(BUILD_DIR)/test_aurafs_open_gate: tests/unit/test_aurafs_open_gate.c tests/unit/test_aurafs_m6.c \
+    kernel/fs/btrfs.c kernel/fs/btrfs.h kernel/fs/aurafs_admission.h \
+    kernel/fs/vfs_open_guard.h kernel/fs/vfsmount.h kernel/fs/fsformat.h \
+    kernel/fs/buffer_cache.c kernel/fs/buffer_cache.h kernel/fs/blkdev.c kernel/fs/blkdev.h \
+    kernel/lib/sha256.c tools/fsbench/clock_math.h
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -O1 -g \
+	          -pthread -ffunction-sections -fdata-sections -I . tests/unit/test_aurafs_open_gate.c \
+	          kernel/fs/buffer_cache.c kernel/fs/blkdev.c kernel/lib/sha256.c \
+	          -Wl,--gc-sections -o $@
+
+$(BUILD_DIR)/test_aurafs_snapshot_gate: tests/unit/test_aurafs_snapshot_gate.c tests/unit/test_aurafs_m6.c \
+    kernel/fs/btrfs.c kernel/fs/btrfs.h kernel/fs/aurafs_admission.h \
+    kernel/fs/vfs_open_guard.h kernel/fs/vfsmount.h kernel/fs/fsformat.h \
+    kernel/fs/buffer_cache.c kernel/fs/buffer_cache.h kernel/fs/blkdev.c kernel/fs/blkdev.h \
+    kernel/lib/sha256.c tools/fsbench/clock_math.h
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -O1 -g \
+	          -pthread -ffunction-sections -fdata-sections -I . tests/unit/test_aurafs_snapshot_gate.c \
+	          kernel/fs/buffer_cache.c kernel/fs/blkdev.c kernel/lib/sha256.c \
+	          -Wl,--gc-sections -o $@
+
+$(BUILD_DIR)/test_aurafs_audit_gate: tests/unit/test_aurafs_audit_gate.c tests/unit/test_aurafs_m6.c \
+    kernel/fs/btrfs.c kernel/fs/btrfs.h kernel/fs/aurafs_admission.h \
+    kernel/fs/vfs_open_guard.h kernel/fs/vfsmount.h kernel/fs/fsformat.h \
+    kernel/fs/buffer_cache.c kernel/fs/buffer_cache.h kernel/fs/blkdev.c kernel/fs/blkdev.h \
+    kernel/lib/sha256.c tools/fsbench/clock_math.h
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -O1 -g \
+	          -pthread -ffunction-sections -fdata-sections -I . tests/unit/test_aurafs_audit_gate.c \
+	          kernel/fs/buffer_cache.c kernel/fs/blkdev.c kernel/lib/sha256.c \
+	          -Wl,--gc-sections -o $@
+
+$(BUILD_DIR)/test_aurafs_sync_gate: tests/unit/test_aurafs_sync_gate.c tests/unit/test_aurafs_m6.c \
+    kernel/fs/btrfs.c kernel/fs/btrfs.h kernel/fs/aurafs_admission.h \
+    kernel/fs/vfs_open_guard.h kernel/fs/vfsmount.h kernel/fs/fsformat.h \
+    kernel/fs/buffer_cache.c kernel/fs/buffer_cache.h kernel/fs/blkdev.c kernel/fs/blkdev.h \
+    kernel/lib/sha256.c tools/fsbench/clock_math.h
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -O1 -g \
+	          -pthread -ffunction-sections -fdata-sections -I . tests/unit/test_aurafs_sync_gate.c \
+	          kernel/fs/buffer_cache.c kernel/fs/blkdev.c kernel/lib/sha256.c \
+	          -Wl,--gc-sections -o $@
+
+$(BUILD_DIR)/test_aurafs_read_gate: tests/unit/test_aurafs_read_gate.c tests/unit/test_aurafs_m6.c \
+    kernel/fs/btrfs.c kernel/fs/btrfs.h kernel/fs/aurafs_admission.h \
+    kernel/fs/vfs_open_guard.h kernel/fs/vfsmount.h kernel/fs/fsformat.h \
+    kernel/fs/buffer_cache.c kernel/fs/buffer_cache.h kernel/fs/blkdev.c kernel/fs/blkdev.h \
+    kernel/lib/sha256.c tools/fsbench/clock_math.h
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -O1 -g \
+	          -pthread -ffunction-sections -fdata-sections -I . tests/unit/test_aurafs_read_gate.c \
+	          kernel/fs/buffer_cache.c kernel/fs/blkdev.c kernel/lib/sha256.c \
+	          -Wl,--gc-sections -o $@
+
+$(BUILD_DIR)/test_aurafs_write_gate: tests/unit/test_aurafs_write_gate.c tests/unit/test_aurafs_m6.c \
+    kernel/fs/btrfs.c kernel/fs/btrfs.h kernel/fs/aurafs_admission.h \
+    kernel/fs/vfs_open_guard.h kernel/fs/vfsmount.h kernel/fs/fsformat.h \
+    kernel/fs/buffer_cache.c kernel/fs/buffer_cache.h kernel/fs/blkdev.c kernel/fs/blkdev.h \
+    kernel/lib/sha256.c tools/fsbench/clock_math.h
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -O1 -g \
+	          -pthread -ffunction-sections -fdata-sections -I . tests/unit/test_aurafs_write_gate.c \
+	          kernel/fs/buffer_cache.c kernel/fs/blkdev.c kernel/lib/sha256.c \
+	          -Wl,--gc-sections -o $@
+
+$(BUILD_DIR)/test_aurafs_open_exclusive: tests/unit/test_aurafs_open_exclusive.c tests/unit/test_aurafs_m6.c \
+    kernel/fs/btrfs.c kernel/fs/btrfs.h kernel/fs/aurafs_admission.h \
+    kernel/fs/vfs_open_guard.h kernel/fs/vfsmount.h kernel/fs/fsformat.h \
+    kernel/fs/buffer_cache.c kernel/fs/buffer_cache.h kernel/fs/blkdev.c kernel/fs/blkdev.h \
+    kernel/lib/sha256.c tools/fsbench/clock_math.h
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -O1 -g \
+	          -pthread -ffunction-sections -fdata-sections -I . tests/unit/test_aurafs_open_exclusive.c \
+	          kernel/fs/buffer_cache.c kernel/fs/blkdev.c kernel/lib/sha256.c \
+	          -Wl,--gc-sections -o $@
+
+$(BUILD_DIR)/test_aurafs_truncate_gate: tests/unit/test_aurafs_truncate_gate.c tests/unit/test_aurafs_m6.c \
+    kernel/fs/btrfs.c kernel/fs/btrfs.h kernel/fs/aurafs_admission.h \
+    kernel/fs/vfs_open_guard.h kernel/fs/vfsmount.h kernel/fs/fsformat.h \
+    kernel/fs/buffer_cache.c kernel/fs/buffer_cache.h kernel/fs/blkdev.c kernel/fs/blkdev.h \
+    kernel/lib/sha256.c tools/fsbench/clock_math.h
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -O1 -g \
+	          -pthread -ffunction-sections -fdata-sections -I . tests/unit/test_aurafs_truncate_gate.c \
+	          kernel/fs/buffer_cache.c kernel/fs/blkdev.c kernel/lib/sha256.c \
+	          -Wl,--gc-sections -o $@
+
+$(BUILD_DIR)/test_aurafs_path_truncate: tests/unit/test_aurafs_path_truncate.c tests/unit/test_aurafs_truncate_gate.c tests/unit/test_aurafs_m6.c \
+    kernel/fs/btrfs.c kernel/fs/btrfs.h kernel/fs/aurafs_admission.h kernel/fs/vfs.h \
+    kernel/fs/vfs_truncate_path.h kernel/fs/vfs_open_guard.h kernel/fs/vfsmount.h kernel/fs/fsformat.h \
+    kernel/fs/buffer_cache.c kernel/fs/buffer_cache.h kernel/fs/blkdev.c kernel/fs/blkdev.h \
+    kernel/lib/sha256.c tools/fsbench/clock_math.h
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -O1 -g \
+	          -pthread -ffunction-sections -fdata-sections -I . tests/unit/test_aurafs_path_truncate.c \
+	          kernel/fs/buffer_cache.c kernel/fs/blkdev.c kernel/lib/sha256.c \
+	          -Wl,--gc-sections -o $@
+
+$(BUILD_DIR)/test_aurafs_truncate_tail: tests/unit/test_aurafs_truncate_tail.c tests/unit/test_aurafs_truncate_gate.c tests/unit/test_aurafs_m6.c \
+    kernel/fs/btrfs.c kernel/fs/btrfs.h kernel/fs/aurafs_admission.h kernel/fs/vfs.h \
+    kernel/fs/vfs_truncate_path.h kernel/fs/vfs_open_guard.h kernel/fs/vfsmount.h kernel/fs/fsformat.h \
+    kernel/fs/buffer_cache.c kernel/fs/buffer_cache.h kernel/fs/blkdev.c kernel/fs/blkdev.h \
+    kernel/lib/sha256.c tools/fsbench/clock_math.h
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -O1 -g \
+	          -pthread -ffunction-sections -fdata-sections -I . tests/unit/test_aurafs_truncate_tail.c \
+	          kernel/fs/buffer_cache.c kernel/fs/blkdev.c kernel/lib/sha256.c \
+	          -Wl,--gc-sections -o $@

@@ -1,6 +1,6 @@
 # AuraLite OS — Filesystem Modernization Plan (`FSMODERN_PLAN.md`)
 
-## Status: M0 ✅ DONE (the instrument and the first numbers) · M1 ✅ DONE (/data survives a power-off) · M2 ✅ DONE (4 KiB blocks: /fat read 7.4×) · M3 ✅ DONE (fsync means something: /fat write+fsync survives SIGKILL) · M4 ✅ DONE (ext2 mount check CLEAN + conformant multi-group format; fat32 fsync ordered) · M5 ✅ DONE (validated) · M6 🟨 IN PROGRESS (M6a–M6t, root audit/history + FD gate + barriers + opt-in dual checkpoints) · M7 ⬜
+## Status: M0 ✅ DONE (the instrument and the first numbers) · M1 ✅ DONE (/data survives a power-off) · M2 ✅ DONE (4 KiB blocks: /fat read 7.4×) · M3 ✅ DONE (fsync means something: /fat write+fsync survives SIGKILL) · M4 ✅ DONE (ext2 mount check CLEAN + conformant multi-group format; fat32 fsync ordered) · M5 ✅ DONE (validated) · M6 🟨 IN PROGRESS (M6a–M6z + M6aa–M6ae, root audit/history + FD gate + barriers + opt-in dual checkpoints) · M7 ⬜
 
 > **Baseline:** `bcc248f` + `patches/0001-HOME-H0-home-directory-and-the-user-database.patch`
 > (HOME_PLAN H0, 2026-11-22). Prerequisite plan: `HOME_PLAN.md` (H4 depends on
@@ -549,6 +549,158 @@ Extra metadata walk on every v2 sync, no speed claim. Not a guarantee against
 later OOM/read/device faults or corrupt file payloads. Existing over-cap v2
 still refuses; no conversion/repair/retirement/reuse. WEAK, reclaim OFF,
 **M6 remains open**; lifecycle/publication/failure proof is still incomplete.
+
+**M6u receipt (2026-11-24):** GitHub user commit `f419689` contains the exact
+cumulative a–t diff; continue from it. Start lifecycle/concurrency phase with
+non-destructive remount admission: -EBUSY before reset/probe if any vnode OFD
+ref (including directory/unlinked/invalidated) or registered snapshot pin
+exists. Legacy/v2 state/cache preservation and zero-device-I/O host matrix,
+quiet retry and two negative controls; guest driver-seam receipt added.
+Full unit, both sanitizers + 930 crash cases, M5, ISO, hardened btrfs 22/22,
+dual 19/19, real FD 12/12 and data 9/9 PASS. Hardened btrfs gate now requires
+two true clean/lifecycle receipts, cleaning only owned fixtures between its
+destructive self-tests; old reused-clean false green is explicitly documented.
+Final regression evidence:
+`docs/measurements/aurafs-m6u-remount-lifetimes-2026-11-24.md`.
+**This phase is NOT closed:** atomic per-ref read is not open/close-vs-remount
+exclusion. External serialization, untracked/raw-operation lifetimes and
+shared scratch remain unresolved. Next work in this SAME phase: operation
+admission/quiescence protocol and complete lifetime ownership; only then
+retirement design, bounded reuse/GC, final crash/performance validation.
+No root retirement/reuse/repair/migration. WEAK, reclaim OFF; **M6 open**.
+
+**M6v receipt (2026-11-24):** optional paired VFS open hooks hold a shared
+AuraFS admission lease from BEFORE lookup (including parent/symlink resolution)
+through OFD ref publication or error. Reinit takes exclusive try-admission,
+then M6u owner scan; every normal return releases. Deterministic host handoff,
+unwind/error/dedup tests, threaded atomic stress and guest admission seam.
+Conservative scope leases ALL hooked mounts (stable boot-only table), so even
+unrelated/FIFO opens can conflict; no fairness promise or I/O spinlock.
+Host OFD publication is modeled, not actual kernel concurrent open execution.
+Raw/port lookup paths, snapshots, all-operation lifetime ownership and shared
+scratch are NOT solved. Continue the SAME lifecycle phase before retirement;
+WEAK, reclaim OFF, **M6 still open**. See M6v evidence for validation results.
+
+**M6w receipt (2026-11-24):** snapshot create/read/roots/release now take
+exclusive lifecycle admission against init, VFS-open handoff and each other.
+Hold through complete read I/O or registry/output publication. Refusal is
+-EBUSY before any token/output/cache/device access; release now returns status
+and preserves the token on busy (callers must retain/retry). Actual host read
+paused in backend, successful/error unwind, exact preservation, alias/final
+release and both admission directions tested for legacy/v2. Two fail-fast
+negative controls and a sequential guest seam; see M6w evidence for results.
+Snapshot API vs reinit is covered; raw/port operations, ordinary read/write/
+sync, reachability audit and shared scratch are NOT. No general concurrent
+filesystem or kernel-SMP proof, no fairness bound. Continue the SAME lifecycle
+phase before retirement/reuse; WEAK, reclaim OFF, **M6 still open**.
+
+**M6x receipt (2026-11-24):** reachability audit holds exclusive lifecycle
+admission across the WHOLE root collection/traversal/report interval. Use
+private held snapshot enumeration, not recursive public gate acquisition.
+Snapshot release/create/read, VFS-open handoff, init and other audits refuse
+while audit is active; busy audit leaves output/cache/device untouched.
+Actual host audit paused before collection and during traversal, including
+no-persistent-owner remount exclusion, read/OOM/error unwind, corrected retry,
+two negative controls and a sequential guest busy-audit seam. See M6x evidence
+for validation. Ordinary/raw/port read/write/sync/lookup, background lifetimes
+and shared scratch still need external serialization: no all-operation/SMP
+proof or safe reclamation claim. Continue the SAME lifecycle phase; no root
+retirement/reuse, WEAK/reclaim OFF, **M6 remains open**.
+
+**M6y receipt (2026-11-24):** driver checkpoint sync now holds exclusive
+lifecycle admission across its entire flush/metadata-check/publication/readback/
+generation interval. Busy refuses before DRIVER I/O; every admitted success/
+error releases. Actual host sync paused at pre/post FLUSH and backend readback,
+normal/error paths and zero-persistent-owner remount exclusion; negative
+controls and sequential guest seam. VFS page-cache flushing precedes the hook:
+NOT syscall-wide exclusion/zero-I/O, mapped-page safety or all-operation proof.
+Ordinary raw read/write/lookup, port/background lifetimes and shared scratch
+still need external serialization. See M6y evidence for full validation.
+Continue the SAME lifecycle phase before retirement/reuse. WEAK/reclaim OFF,
+**M6 still open**; no format/durability-class or migration change.
+
+**M6z receipt (2026-11-24):** driver file .read takes exclusive lifecycle
+admission BEFORE vnode dereference, through all I/O/copies and return. Busy
+preserves input/output/cache/device, every normal error/EOF/success releases.
+Actual metadata/second-data backend pauses for legacy/v2, admitted partial-
+error semantics, no-persistent-owner remount case and two negative controls;
+sequential guest busy-read seam. See evidence for full regression results.
+Private snapshot read_at avoids nested acquisition. NOT full VFS read/pread/
+mmap synchronization or stale-pointer validation: raw pointer lifetime before
+entry and atime updates afterward remain caller-owned. Ordinary writes,
+lookup/stat/readdir/attributes/port/background paths and shared scratch remain
+open. Continue the SAME lifecycle phase; WEAK/reclaim OFF, **M6 not closed**.
+
+**M6aa receipt (2026-11-24):** after M6z continue suffixes, SAME lifecycle
+phase. Driver .write takes exclusive admission before vnode validation,
+through private data/edit staging and live-root/size publication. Busy is
+side-effect-free; all normal returns drop admission. Host actual metadata/
+post-first-append pauses, late cursor advance vs old published root, injected
+errors/ENOSPC/invalid inputs, no-persistent-owner remount case, OLD snapshot/
+NEW live bytes, two negative controls and sequential guest seam. See evidence.
+NOT truncate/namespace/attributes, whole VFS/OFD/append/page-cache transaction
+or stale-pointer validity. Open's reader lease makes blind nested exclusive
+wrappers wrong for its own create/truncate/chmod path. These operations and
+metadata/port/background lifetimes/shared scratch still need external
+serialization and further design. Admitted failure is not allocation/media
+rollback. No safe retirement/reuse yet; WEAK/reclaim OFF, **M6 still open**.
+
+**M6ab receipt (2026-11-24):** upstream now `9e09e6b` (GUI merge); port
+M6u–M6aa prerequisites preserving upstream GUI source/plan/entry. AuraFS VFS
+open lease becomes EXCLUSIVE across existing lookup-to-OFD interval. Second,
+nested and even unrelated open can EBUSY before body under the unchanged
+all-hooked-mount scope. Exact-pair dedup retained; distinct-data aliases of
+singleton AuraFS fail closed/unwind, not nested acquisition. Host exact guard
+with actual raw create/truncate/settimes and modeled OFD handoff, two negative
+controls, sequential guest receipt; see evidence for new-HEAD validation.
+No queuing/fairness/kernel-SMP or full POSIX/open behavior claim. Covers open
+vs open scratch interval, not direct raw mutation/lookup/metadata callbacks,
+port/background/pointer/OFD ownership. Further raw-hook admission must avoid
+recursive exclusive acquisition from within the open body. SAME phase;
+WEAK/reclaim OFF, **M6 remains open**, no retirement/reuse yet.
+
+**M6ac receipt (2026-11-24):** public truncate holds exclusive admission
+before vnode validation through normal return. VFS-open passes actual acquired
+guard context to optional truncate_open callback; ops must match acquired set,
+no recursive gate acquisition. Missing pairs/empty/foreign/ended guards fail
+closed; other FS fallback preserved. Kernel vfs_ops consumers must rebuild.
+Host public/open paths paused at metadata IO and late queue AFTER observed
+intermediate root update, normal/error/unwind and no-owner remount cases;
+three negative controls and REAL userspace O_TRUNC checks (read-only preserve,
+writable zero-size and subsequent write). See evidence for regression results.
+Trusted kernel context, NOT ownership authentication/stale-pointer validation.
+Truncate retains incremental roots and weak tree-visit/drop error propagation:
+no atomicity/rollback/new fail-closed mutation claim. Namespace/attributes/
+lookup/stat/readdir and complete VFS/OFD/port/background lifetime/scratch remain
+open. SAME phase, WEAK/reclaim OFF, **M6 not closed**, no retirement/reuse.
+
+**M6ad receipt (2026-11-24):** VFS path-truncate acquires existing bounded
+mount-set guard BEFORE resolve_path, uses admitted held callback, retains lease
+through timestamp update/error unwind. Exact production function extracted to
+vfs_truncate_path.h; host resolver/time seams are modeled, actual driver/cache
+not. Forced legacy/v2 lookup/late-edit/early-error/stamp pauses, no persistent
+owners, busy no-lookup preservation, quiet retry and negative controls. Guest
+SYS_TRUNCATE shrink/missing-error/empty tests added. Attempted zero-extension
+test exposed inherited partial-shrink/grow old-byte resurfacing on saved M6ac
+legacy/v2 driver: NOT fixed; explicit pending semantic defect (see evidence). This closes the M6ac
+explicit path-truncate borrowed-vnode interval, NOT raw namespace/attribute/
+stat/readdir or other lookup callsites, dynamic mounts, complete OFD/port/
+background/shared-scratch ownership. No permission-policy rewrite or mutation
+atomicity/error-propagation fix. Evidence has exact validation and limits.
+**M6 NOT closed**, same lifecycle phase, WEAK/reclaim OFF.
+
+**M6ae receipt (2026-11-24):** fix M6ad partial shrink/grow old-byte resurfacing
+via CoW partial tail, cutoff=min(old,new), private edit+inode root and single
+live publication. Truncate-only bounded checked walk (8 heap frames/~33KiB,
+4194304 steps), removal/read/data/insert errors propagate; failure can append
+orphan blocks/cache writes, no cursor rollback/durability atomicity guarantee.
+Host16 shapes/68 failures, snapshots/remount/write-gap/multileaf and4 controls;
+restore formerly-failing actual SYS_TRUNCATE zero-tail guest assertion. Evidence
+records regressions. Historical ac/ad intermediate-root observations superseded
+by private-root invariant. No format migration/volume sweep; untouched pre-fix
+hidden tail via legacy sparse WRITE remains separate gap. Raw namespace/
+attributes/other lookups/stat/readdir and full OFD/ports/background/scratch
+lifetime still open. **M6 NOT closed**, SAME phase, WEAK/reclaim OFF.
 
 Built by evolving btrfs.c per D2:
 

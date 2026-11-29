@@ -257,6 +257,14 @@ static void t_mount_wide_fallback(void)
     CHECK_EQ(vfs_fsync(&ofd_b, SYNC_DATA), -EIO);
     fs_b.sync_rc = -EIO;
     CHECK_EQ(vfs_fsync(&ofd_b, SYNC_DATA), -EIO);
+    /* M6y: admission conflict must remain retryable, not success/EIO.
+     * VFS page-cache flush STILL precedes this hook, even on EBUSY. */
+    int before_flushes = page_flushes;
+    fs_b.sync_rc = -EBUSY;
+    CHECK_EQ(vfs_fsync(&ofd_b, SYNC_DATA), -EBUSY);
+    CHECK_EQ(page_flushes, before_flushes + 1);
+    CHECK_EQ(vfs_fdatasync(&ofd_b), -EBUSY);
+    CHECK_EQ(page_flushes, before_flushes + 2);
 }
 
 /* ---- 3. SYNC_META reaches the filesystem as SYNC_META ---------------- */

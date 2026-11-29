@@ -38,6 +38,7 @@
 
 #include <stdint.h>
 #include "kernel/fs/btrfs.h"
+#include "kernel/fs/aurafs_admission.h"
 #include "kernel/fs/fsformat.h"
 #include "kernel/fs/buffer_cache.h"
 #include "kernel/lib/kprintf.h"
@@ -140,6 +141,16 @@ struct btrfs_mount {
 };
 
 static struct btrfs_mount bm;
+static struct aurafs_admission aurafs_open_admission;
+static int aurafs_open_enter(void *data) {
+    (void)data;
+    return aurafs_admission_exclusive(&aurafs_open_admission) == 0 ? 0 : -EBUSY;
+}
+static void aurafs_open_leave(void *data) {
+    (void)data;
+    (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+}
+
 /* Volatile snapshot tokens must not survive a mount attempt. */
 static uint64_t aurafs_mount_epoch;
 static uint64_t aurafs_snapshot_id; /* never wrap/reuse during kernel lifetime */
@@ -1237,15 +1248,26 @@ static int64_t btrfs_read_at(uint64_t root, uint64_t ino, uint64_t pos,
     return (int64_t)done;
 }
 
+static int64_t btrfs_read_held(struct vnode *vn, uint64_t pos, void *buf, uint64_t count);
+/* Driver interval only: raw vnode acquisition before entry and VFS atime
+ * afterward remain caller-owned. Busy must not dereference vn or touch buf. */
 static int64_t btrfs_read(struct vnode *vn, uint64_t pos, void *buf, uint64_t count) {
+    if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -EBUSY;
+    int64_t rc = btrfs_read_held(vn, pos, buf, count);
+    (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+    return rc;
+}
+static int64_t btrfs_read_held(struct vnode *vn, uint64_t pos, void *buf, uint64_t count) {
     struct btrfs_vinfo *v = vn ? (struct btrfs_vinfo *)vn->fs_data : NULL;
     if (!v || v->is_dir) return -1;
     return btrfs_read_at(bm.tree_root_lba, v->objectid, pos, buf, count);
 }
 
 /* In-memory read-only snapshots. No root switch, checkpoint or data copy.
- * All API calls share the driver's existing scratch buffers: the caller
- * must serialize them with ordinary filesystem operations. */
+ * M6w: snapshot API calls take exclusive lifecycle admission against each
+ * other, VFS-open handoff, audit and init. Raw/other operations
+ * STILL require external serialization (shared scratch is not solved).
+ * Keep held bodies private: never recursively enter this try-only gate. */
 static int aurafs_snapshot_slot(const struct aurafs_snapshot *snapshot) {
     if (!snapshot || !bm.mounted || !snapshot->registration_id) return -1;
     for (unsigned i = 0; i < AURAFS_MAX_SNAPSHOTS; i++) {
@@ -1258,7 +1280,7 @@ static int aurafs_snapshot_slot(const struct aurafs_snapshot *snapshot) {
     return -1;
 }
 
-int aurafs_snapshot_create(struct aurafs_snapshot *snapshot) {
+static int aurafs_snapshot_create_held(struct aurafs_snapshot *snapshot) {
     if (!snapshot || !bm.mounted || !aurafs_mount_epoch ||
         aurafs_snapshot_id == UINT64_MAX) return -1;
     int slot = -1;
@@ -1279,7 +1301,7 @@ int aurafs_snapshot_create(struct aurafs_snapshot *snapshot) {
     return 0;
 }
 
-int aurafs_snapshot_roots(struct aurafs_snapshot *roots, uint32_t capacity) {
+static int aurafs_snapshot_roots_held(struct aurafs_snapshot *roots, uint32_t capacity) {
     if (!bm.mounted) return -1;
     unsigned count = 0;
     for (unsigned i = 0; i < AURAFS_MAX_SNAPSHOTS; i++)
@@ -1293,7 +1315,7 @@ int aurafs_snapshot_roots(struct aurafs_snapshot *roots, uint32_t capacity) {
     return (int)count;
 }
 
-int64_t aurafs_snapshot_read(const struct aurafs_snapshot *snapshot,
+static int64_t aurafs_snapshot_read_held(const struct aurafs_snapshot *snapshot,
                              const char *path, uint64_t pos, void *buf,
                              uint64_t count) {
     if (aurafs_snapshot_slot(snapshot) < 0 || !path ||
@@ -1311,14 +1333,54 @@ int64_t aurafs_snapshot_read(const struct aurafs_snapshot *snapshot,
     return btrfs_read_at(snapshot->root_lba, ino, pos, buf, count);
 }
 
-void aurafs_snapshot_release(struct aurafs_snapshot *snapshot) {
+static int aurafs_snapshot_release_held(struct aurafs_snapshot *snapshot) {
     int slot = aurafs_snapshot_slot(snapshot);
     if (slot >= 0) memset(&aurafs_snapshots[slot], 0, sizeof(aurafs_snapshots[slot]));
     if (snapshot) memset(snapshot, 0, sizeof(*snapshot));
+    return 0;
 }
 
+/* Busy means no token/registry/output/cache/IO change. In particular release
+ * must NOT erase the caller's only token if exclusive admission is occupied.
+ * All normally returning held bodies release, including errors/empty results. */
+int aurafs_snapshot_create(struct aurafs_snapshot *snapshot) {
+    if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -EBUSY;
+    int rc = aurafs_snapshot_create_held(snapshot);
+    (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+    return rc;
+}
+int aurafs_snapshot_roots(struct aurafs_snapshot *roots, uint32_t capacity) {
+    if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -EBUSY;
+    int rc = aurafs_snapshot_roots_held(roots, capacity);
+    (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+    return rc;
+}
+int64_t aurafs_snapshot_read(const struct aurafs_snapshot *snapshot,
+                             const char *path, uint64_t pos, void *buf,
+                             uint64_t count) {
+    if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -EBUSY;
+    int64_t rc = aurafs_snapshot_read_held(snapshot, path, pos, buf, count);
+    (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+    return rc;
+}
+int aurafs_snapshot_release(struct aurafs_snapshot *snapshot) {
+    if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -EBUSY;
+    int rc = aurafs_snapshot_release_held(snapshot);
+    (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+    return rc;
+}
+
+static int64_t btrfs_write_held(struct vnode *vn, uint64_t pos, const void *buf, uint64_t count);
+/* Covers data/edit staging through live-root and size publication. Does NOT
+ * guard other mutation hooks (truncate/namespace/attributes) or VFS offsets. */
 static int64_t btrfs_write(struct vnode *vn, uint64_t pos, const void *buf, uint64_t count) {
-    struct btrfs_vinfo *v = (struct btrfs_vinfo *)vn->fs_data;
+    if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -EBUSY;
+    int64_t rc = btrfs_write_held(vn, pos, buf, count);
+    (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+    return rc;
+}
+static int64_t btrfs_write_held(struct vnode *vn, uint64_t pos, const void *buf, uint64_t count) {
+    struct btrfs_vinfo *v = vn ? (struct btrfs_vinfo *)vn->fs_data : NULL;
     if (!v || v->is_dir) return -1;
     if (count == 0) return 0;
     if (!buf || count > INT64_MAX || pos > UINT64_MAX - count) return -1;
@@ -1385,31 +1447,112 @@ static int64_t btrfs_write(struct vnode *vn, uint64_t pos, const void *buf, uint
     return (int64_t)done;
 }
 
-/* tree_visit callback: drop any extent fully beyond new_size. */
-struct trunc_ctx { uint64_t nsz; };
-static int trunc_drop_extent(uint64_t o, uint32_t t, uint64_t off,
-                             const uint8_t *d, uint32_t s, void *c) {
-    (void)t; (void)d; (void)s;
-    struct trunc_ctx *tc = (struct trunc_ctx*)c;
-    if (off >= tc->nsz) {
-        uint64_t nr;
-        if (tree_remove(bm.tree_root_lba, o, BTRFS_ITYPE_EXTENT, off, &nr) == 0)
-            bm.tree_root_lba = nr;
-    }
-    return 0;
+/* M6ae: walk ORIGINAL tree, stage all truncate edits on private_root.
+ * cutoff=min(old,new) also repairs stale hidden tails on a later growth of
+ * an older volume. Never zero a shared data block in place (snapshots). */
+struct trunc_ctx { uint64_t cutoff, private_root; };
+static int trunc_edit_extent(uint64_t o, uint32_t t, uint64_t off,
+                              const uint8_t *d, uint32_t s, void *c) {
+    (void)t;
+    struct trunc_ctx *tc = (struct trunc_ctx *)c;
+    if (s != EXTENT_REC_SIZE || off % DATA_PAYLOAD || r64(d + 8) != DATA_PAYLOAD)
+        return -1;
+    if (off >= tc->cutoff)
+        return tree_remove(tc->private_root, o, BTRFS_ITYPE_EXTENT, off,
+                           &tc->private_root);
+    uint64_t kept = tc->cutoff - off;
+    if (kept >= DATA_PAYLOAD) return 0;
+    uint64_t old_lba = r64(d);
+    if (!old_lba || blk_read(old_lba, bdatabuf) != 0 ||
+        blk_type_hdr(bdatabuf) != BT_DATA) return -1;
+    /* Avoid needless CoW for already-zero tails; the read must still work. */
+    int dirty = 0;
+    for (uint32_t i = (uint32_t)kept; i < DATA_PAYLOAD; i++)
+        if (bdatabuf[BTRFS_HDR_SIZE + i]) { dirty = 1; break; }
+    if (!dirty) return 0;
+    memset(bdatabuf + BTRFS_HDR_SIZE + (uint32_t)kept, 0,
+           DATA_PAYLOAD - (uint32_t)kept);
+    uint64_t lba = blk_alloc();
+    if (!lba || blk_write(lba, bdatabuf, BT_DATA, o) != 0) return -1;
+    uint8_t rec[EXTENT_REC_SIZE];
+    w64(rec, lba); w64(rec + 8, DATA_PAYLOAD);
+    return tree_insert(tc->private_root, o, BTRFS_ITYPE_EXTENT, off,
+                       rec, sizeof(rec), &tc->private_root);
 }
 
+/* Strict, bounded truncate-only traversal. Legacy tree_visit's historical
+ * read-error-as-empty behavior remains unchanged for unrelated callers.
+ * Heap frames avoid another node-sized array per recursive kernel frame. */
+struct trunc_frame { uint8_t blk[BTRFS_NODE_SIZE]; uint32_t next, count, type; };
+static int trunc_walk(uint64_t root, uint64_t ino, struct trunc_ctx *tc) {
+    struct trunc_frame *frames = kmalloc(sizeof(*frames) * BTRFS_MAX_LEVELS);
+    if (!frames) return -1;
+    uint32_t depth = 0, steps = 0;
+    uint64_t lba = root;
+    int load = 1, rc = -1;
+    for (;;) {
+        struct trunc_frame *f = &frames[depth];
+        if (++steps > AURAFS_MOUNT_MAX_STEPS) goto out;
+        if (load) {
+            if (!lba || blk_read(lba, f->blk) != 0) goto out;
+            f->next = 0; f->type = blk_type_hdr(f->blk);
+            if (f->type == BT_LEAF) {
+                f->count = (uint32_t)leaf_nslots(f->blk);
+                if (f->count > MAX_LEAF_ITEMS) goto out;
+            } else if (f->type == BT_ROOT) {
+                f->count = (uint32_t)root_nptrs(f->blk);
+                if (!f->count || f->count > MAX_NODE_PTRS) goto out;
+            } else goto out;
+            load = 0;
+        }
+        if (f->next == f->count) {
+            if (!depth) { rc = 0; goto out; }
+            depth--; continue;
+        }
+        uint32_t index = f->next++;
+        uint64_t o, off; uint32_t t;
+        if (f->type == BT_LEAF) {
+            uint32_t dd, ds;
+            leaf_get(f->blk, (int)index, &o, &t, &off, &dd, &ds);
+            if (dd > BTRFS_CSUM_OFFSET || ds > BTRFS_CSUM_OFFSET - dd) goto out;
+            if (o == ino && t == BTRFS_ITYPE_EXTENT &&
+                trunc_edit_extent(o, t, off, f->blk + dd, ds, tc) != 0) goto out;
+        } else {
+            root_get(f->blk, (int)index, &o, &t, &off, &lba);
+            if (depth + 1 >= BTRFS_MAX_LEVELS) goto out;
+            depth++; load = 1;
+        }
+    }
+out:
+    kfree(frames);
+    return rc;
+}
+
+static int btrfs_truncate_held(struct vnode *vn, uint64_t new_size);
 static int btrfs_truncate(struct vnode *vn, uint64_t new_size) {
-    struct btrfs_vinfo *v = (struct btrfs_vinfo *)vn->fs_data;
+    if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -EBUSY;
+    int rc = btrfs_truncate_held(vn, new_size);
+    (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+    return rc;
+}
+/* Public wrapper OR VFS open/path-truncate under exact acquired lease. */
+static int btrfs_truncate_held(struct vnode *vn, uint64_t new_size) {
+    struct btrfs_vinfo *v = vn ? (struct btrfs_vinfo *)vn->fs_data : NULL;
     if (!v || v->is_dir) return -1;
     uint8_t rec[INODE_REC_SIZE];
     if (inode_get(v->objectid, rec) != 0) return -1;
-    struct trunc_ctx tc = { new_size };
-    tree_visit(bm.tree_root_lba, v->objectid, BTRFS_ITYPE_EXTENT,
-               trunc_drop_extent, &tc);
+    uint64_t old_size = r64(rec + 24);
+    struct trunc_ctx tc = {
+        new_size < old_size ? new_size : old_size, bm.tree_root_lba
+    };
+    if (trunc_walk(bm.tree_root_lba, v->objectid, &tc) != 0) return -1;
     w64(rec + 24, new_size);
     w64(rec + 48, 1337);
-    if (inode_update(v->objectid, rec) != 0) return -1;
+    if (tree_insert(tc.private_root, v->objectid, BTRFS_ITYPE_INODE, 0,
+                    rec, sizeof(rec), &tc.private_root) != 0) return -1;
+    /* Single live publication only after every checked edit succeeds. Failed
+     * attempts may consume append space/cache writes; never roll cursor back. */
+    bm.tree_root_lba = tc.private_root;
     v->size = new_size;
     v->vnode.size = new_size;
     return 0;
@@ -1641,7 +1784,16 @@ static int btrfs_stat(struct vnode *vn, struct vfs_stat *st) {
 /* fsync: persist generation, tree root and free-block pointer to the
  * superblock so a remount continues exactly here. */
 static int aurafs_checkpoint_tree_guard(const uint8_t *sb);
+static int btrfs_sync_held(void *fs_data);
+/* Driver-level admission only: VFS page-cache flush may precede this hook.
+ * Ordinary raw writes/read/lookup still need external serialization. */
 static int btrfs_sync(void *fs_data) {
+    if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -EBUSY;
+    int rc = btrfs_sync_held(fs_data);
+    (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+    return rc;
+}
+static int btrfs_sync_held(void *fs_data) {
     (void)fs_data;
     if (!bm.mounted || bm.generation == UINT64_MAX) return -1;
     if (bm.dual && (bm.nodesize != BTRFS_NODE_SIZE ||
@@ -1719,6 +1871,8 @@ static int btrfs_sync(void *fs_data) {
 }
 
 const struct vfs_ops btrfs_ops = {
+    .open_enter = aurafs_open_enter,
+    .open_leave = aurafs_open_leave,
     .lookup   = btrfs_lookup,
     .create   = btrfs_create,
     .read     = btrfs_read,
@@ -1732,6 +1886,7 @@ const struct vfs_ops btrfs_ops = {
     .settimes = btrfs_settimes,
     .stat     = btrfs_stat,
     .truncate = btrfs_truncate,
+    .truncate_open = btrfs_truncate_held,
     .sync     = btrfs_sync,
     /* FSMODERN M3: WEAK, and the reason is specific.  btrfs keeps its
      * tree index in RAM (bm.tree_root_lba) and only writes it on .sync, so
@@ -1974,7 +2129,7 @@ static int aurafs_audit_leaf(const uint8_t *blk, uint32_t count) {
     return 0;
 }
 
-int aurafs_reachability_audit(struct aurafs_reachability *report) {
+static int aurafs_reachability_audit_held(struct aurafs_reachability *report) {
     if (!report || !bm.mounted || aurafs_checkpoint_overflow ||
         !aurafs_checkpoint_count || bm.nodesize != BTRFS_NODE_SIZE ||
         bm.next_free_block > bm.max_block ||
@@ -1998,7 +2153,9 @@ int aurafs_reachability_audit(struct aurafs_reachability *report) {
                                         .allocation_end = bm.next_free_block};
     w->roots[1] = (struct aurafs_snapshot){.root_lba = r64(w->data + 64),
                                         .allocation_end = r64(w->data + 72)};
-    int snaps = aurafs_snapshot_roots(w->roots + 2, AURAFS_MAX_SNAPSHOTS);
+    /* Already exclusive: public roots() would recursively refuse EBUSY.
+     * Keep registry stable until the whole traversal/report is finished. */
+    int snaps = aurafs_snapshot_roots_held(w->roots + 2, AURAFS_MAX_SNAPSHOTS);
     if (snaps < 0) goto out;
     result.roots = 2 + snaps;
     for (unsigned i = 0; i < aurafs_checkpoint_count; i++) {
@@ -2084,6 +2241,15 @@ out:
     return rc;
 }
 
+/* Lifecycle-only exclusion: other mutation/port lookup hooks are not gated yet.
+ * Busy does not allocate, inspect state, read media or touch caller output. */
+int aurafs_reachability_audit(struct aurafs_reachability *report) {
+    if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -EBUSY;
+    int rc = aurafs_reachability_audit_held(report);
+    (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+    return rc;
+}
+
 /* Mandatory selected-tree verification for v2, before mounted publication.
  * User-selected policy: fail closed on corruption/OOM/limits, never rollback.
  * Prefix budget: 1 GiB, depth 8 edges, 4M frame steps. Metadata only: extent
@@ -2164,7 +2330,31 @@ static int aurafs_checkpoint_tree_guard(const uint8_t *sb) {
                                                AURAFS_MOUNT_MAX_STEPS);
 }
 
+/* Owner scan inside exclusive open-handoff admission; NOT an all-operation
+ * lock. Callers must still quiesce raw/snapshot/other operations. Refuse
+ * BEFORE resetting any global state, probing capacity or touching caches.
+ * Scan all slots, even invalidated/unlinked ones: OFDs own vnode identity,
+ * not its current pathname or cache in_use flag. */
+static int aurafs_remount_busy(void) {
+    for (unsigned i = 0; i < BTRFS_MAX_OPEN_VNODES; i++)
+        if (__atomic_load_n(&bv4pool[i].vnode.vfs_refs, __ATOMIC_ACQUIRE)) return 1;
+    for (unsigned i = 0; i < AURAFS_MAX_SNAPSHOTS; i++)
+        if (aurafs_snapshots[i].token.registration_id) return 1;
+    return 0;
+}
+
+static int btrfs_init_exclusive(int prefer_port);
 int btrfs_init(int prefer_port) {
+    if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -EBUSY;
+    int rc = btrfs_init_exclusive(prefer_port);
+    (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+    return rc;
+}
+static int btrfs_init_exclusive(int prefer_port) {
+    if (aurafs_remount_busy()) {
+        kprintf("[aurafs] remount refused: live vnode/snapshot pins; current mount preserved\n");
+        return -EBUSY;
+    }
     memset(aurafs_checkpoint_history, 0, sizeof(aurafs_checkpoint_history));
     aurafs_checkpoint_count = 0;
     aurafs_checkpoint_overflow = 0;
@@ -2273,6 +2463,175 @@ out:
     if (fresh) fresh->vfs_refs--;
     if (old) old->vfs_refs--;
     return rc;
+}
+
+/* Driver seam only: busy snapshots must not consume/erase any live token. */
+static int btrfs_test_snapshot_admission(struct aurafs_snapshot *pin) {
+    for (unsigned writer = 0; writer < 2; writer++) {
+        struct aurafs_snapshot before = *pin, output, saved;
+        memset(&output, 0xa5, sizeof(output)); saved = output;
+        char bytes[4] = {1, 2, 3, 4};
+        int rc = writer ? aurafs_admission_exclusive(&aurafs_open_admission) :
+                          btrfs_ops.open_enter(NULL);
+        if (rc) return -1;
+        int bad = aurafs_snapshot_create(&output) != -EBUSY ||
+                  aurafs_snapshot_roots(&output, 1) != -EBUSY ||
+                  aurafs_snapshot_read(pin, "m6u-remount-live", 0, bytes, 4) != -EBUSY ||
+                  aurafs_snapshot_release(pin) != -EBUSY ||
+                  memcmp(pin, &before, sizeof(before)) ||
+                  memcmp(&output, &saved, sizeof(saved)) ||
+                  bytes[0] != 1 || bytes[1] != 2 || bytes[2] != 3 || bytes[3] != 4;
+        if (writer) (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+        else btrfs_ops.open_leave(NULL);
+        if (bad) return -1;
+    }
+    return 0;
+}
+
+/* Guest driver-seam test: modeled OFD pin, not a new userspace remount ABI.
+ * No successful reinit here: the shell may own other live references. */
+static int btrfs_test_remount_lifetimes(void) {
+    /* Keep storage reserved even if cleanup is busy. A later serialized
+     * self-test can retry release; never discard the only token on EBUSY. */
+    static struct aurafs_snapshot pin;
+    if (pin.registration_id && aurafs_snapshot_release(&pin) != 0) return -1;
+    struct vnode *v = btrfs_create(NULL, "m6u-remount-live");
+    int rc = -1;
+    if (!v || btrfs_write(v, 0, "LIVE", 4) != 4) return -1;
+    v->vfs_refs++;
+    uint64_t root = bm.tree_root_lba, end = bm.next_free_block;
+    uint64_t epoch = aurafs_mount_epoch, generation = bm.generation;
+    int device = bm.bdev;
+    if (btrfs_init(-1) != -EBUSY || !bm.mounted || bm.bdev != device ||
+        bm.tree_root_lba != root || bm.next_free_block != end ||
+        bm.generation != generation || aurafs_mount_epoch != epoch) goto out;
+    if (aurafs_snapshot_create(&pin) != 0) goto out;
+    v->vfs_refs--;
+    if (btrfs_test_snapshot_admission(&pin) != 0) goto release;
+    kprintf("[btrfs] PASS: busy snapshot API preserves token/registry/output until retry\n");
+    if (btrfs_init(-1) != -EBUSY || !bm.mounted ||
+        aurafs_mount_epoch != epoch || bm.tree_root_lba != root) goto release;
+    char bytes[8];
+    if (aurafs_snapshot_read(&pin, "m6u-remount-live", 0, bytes, sizeof(bytes)) != 4 ||
+        memcmp(bytes, "LIVE", 4)) goto release;
+    rc = 0;
+release:
+    if (aurafs_snapshot_release(&pin) != 0) return -1;
+    btrfs_unlink(NULL, "m6u-remount-live");
+    return rc;
+out:
+    v->vfs_refs--;
+    if (aurafs_snapshot_release(&pin) != 0) return -1;
+    btrfs_unlink(NULL, "m6u-remount-live");
+    return rc;
+}
+
+static int btrfs_test_open_admission(void) {
+    uint64_t epoch = aurafs_mount_epoch, root = bm.tree_root_lba;
+    if (btrfs_ops.open_enter(NULL) != 0) return -1;
+    int rc = btrfs_init(-1);
+    btrfs_ops.open_leave(NULL);
+    if (rc != -EBUSY || !bm.mounted || aurafs_mount_epoch != epoch || bm.tree_root_lba != root)
+        return -1;
+    if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -1;
+    rc = btrfs_ops.open_enter(NULL);
+    (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+    if (rc != -EBUSY) { if (!rc) btrfs_ops.open_leave(NULL); return -1; }
+    if (btrfs_ops.open_enter(NULL) != 0) return -1;
+    btrfs_ops.open_leave(NULL);
+    return 0;
+}
+
+/* Sequential driver seam, not a concurrent userspace remount syscall. */
+static int btrfs_test_audit_admission(void) {
+    for (unsigned writer = 0; writer < 2; writer++) {
+        struct aurafs_reachability report, saved;
+        memset(&report, 0xa5, sizeof(report)); saved = report;
+        int rc = writer ? aurafs_admission_exclusive(&aurafs_open_admission) :
+                          btrfs_ops.open_enter(NULL);
+        if (rc) return -1;
+        int bad = aurafs_reachability_audit(&report) != -EBUSY ||
+                  aurafs_reachability_audit(NULL) != -EBUSY ||
+                  memcmp(&report, &saved, sizeof(saved));
+        if (writer) (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+        else btrfs_ops.open_leave(NULL);
+        if (bad) return -1;
+    }
+    return 0;
+}
+
+/* Sequential seam: busy checkpoint hook must not advance publication state. */
+static int btrfs_test_sync_admission(void) {
+    for (unsigned writer = 0; writer < 2; writer++) {
+        uint64_t root = bm.tree_root_lba, end = bm.next_free_block;
+        uint64_t generation = bm.generation, active = bm.active_super;
+        unsigned history = aurafs_checkpoint_count;
+        int rc = writer ? aurafs_admission_exclusive(&aurafs_open_admission) :
+                          btrfs_ops.open_enter(NULL);
+        if (rc) return -1;
+        int bad = btrfs_ops.sync(NULL) != -EBUSY || bm.tree_root_lba != root ||
+                  bm.next_free_block != end || bm.generation != generation ||
+                  bm.active_super != active || aurafs_checkpoint_count != history;
+        if (writer) (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+        else btrfs_ops.open_leave(NULL);
+        if (bad) return -1;
+    }
+    return 0;
+}
+
+/* Busy even for NULL input: admission precedes vnode validation. */
+static int btrfs_test_read_admission(void) {
+    for (unsigned writer = 0; writer < 2; writer++) {
+        char bytes[4] = {1, 2, 3, 4};
+        int rc = writer ? aurafs_admission_exclusive(&aurafs_open_admission) :
+                          btrfs_ops.open_enter(NULL);
+        if (rc) return -1;
+        int bad = btrfs_ops.read(NULL, 0, bytes, sizeof(bytes)) != -EBUSY ||
+                  bytes[0] != 1 || bytes[1] != 2 || bytes[2] != 3 || bytes[3] != 4;
+        if (writer) (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+        else btrfs_ops.open_leave(NULL);
+        if (bad) return -1;
+    }
+    return 0;
+}
+
+/* Busy precedes vnode/buffer validation and append cursor changes. */
+static int btrfs_test_write_admission(void) {
+    for (unsigned writer = 0; writer < 2; writer++) {
+        uint64_t root = bm.tree_root_lba, end = bm.next_free_block;
+        int rc = writer ? aurafs_admission_exclusive(&aurafs_open_admission) :
+                          btrfs_ops.open_enter(NULL);
+        if (rc) return -1;
+        int bad = btrfs_ops.write(NULL, 0, "TEST", 4) != -EBUSY ||
+                  bm.tree_root_lba != root || bm.next_free_block != end;
+        if (writer) (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+        else btrfs_ops.open_leave(NULL);
+        if (bad) return -1;
+    }
+    return 0;
+}
+
+/* Sequential driver seam; actual competing opens are host-modeled separately. */
+static int btrfs_test_open_exclusive(void) {
+    if (btrfs_ops.open_enter(NULL) != 0) return -1;
+    uint64_t root = bm.tree_root_lba, end = bm.next_free_block;
+    int rc = btrfs_ops.open_enter(NULL);
+    if (!rc) btrfs_ops.open_leave(NULL);
+    btrfs_ops.open_leave(NULL);
+    if (rc != -EBUSY || bm.tree_root_lba != root || bm.next_free_block != end) return -1;
+    if (btrfs_ops.open_enter(NULL) != 0) return -1;
+    btrfs_ops.open_leave(NULL);
+    return 0;
+}
+
+/* Direct truncate must refuse under an existing open lease; O_TRUNC uses
+ * the VFS guard's held dispatch instead (real userspace FD gate covers it). */
+static int btrfs_test_truncate_admission(void) {
+    if (btrfs_ops.open_enter(NULL) != 0) return -1;
+    uint64_t root = bm.tree_root_lba, end = bm.next_free_block;
+    int rc = btrfs_ops.truncate(NULL, 0);
+    btrfs_ops.open_leave(NULL);
+    return rc == -EBUSY && bm.tree_root_lba == root && bm.next_free_block == end ? 0 : -1;
 }
 
 int btrfs_self_test(void) {
@@ -2421,6 +2780,41 @@ int btrfs_self_test(void) {
         return -13;
     }
     kprintf("[btrfs] PASS: pinned vnode identity, unlink/recreate, rename/hard-link aliases\n");
+    if (btrfs_test_remount_lifetimes() != 0) {
+        kprintf("[btrfs] FAIL: remount lifetime admission\n");
+        return -14;
+    }
+    kprintf("[btrfs] PASS: remount refuses live vnode/snapshot pins, current mount preserved\n");
+    if (btrfs_test_open_admission() != 0) {
+        kprintf("[btrfs] FAIL: open/reinit admission\n"); return -15;
+    }
+    kprintf("[btrfs] PASS: VFS open admission excludes reinit, exclusive reinit excludes open\n");
+    if (btrfs_test_audit_admission() != 0) {
+        kprintf("[btrfs] FAIL: audit lifecycle admission\n"); return -16;
+    }
+    kprintf("[btrfs] PASS: busy audit preserves report under open/exclusive admission\n");
+    if (btrfs_test_sync_admission() != 0) {
+        kprintf("[btrfs] FAIL: checkpoint sync lifecycle admission\n"); return -17;
+    }
+    kprintf("[btrfs] PASS: busy checkpoint sync preserves publication state\n");
+    if (btrfs_test_read_admission() != 0) {
+        kprintf("[btrfs] FAIL: file read lifecycle admission\n"); return -18;
+    }
+    kprintf("[btrfs] PASS: busy file read preserves output before vnode access\n");
+    if (btrfs_test_write_admission() != 0) {
+        kprintf("[btrfs] FAIL: file write lifecycle admission\n"); return -19;
+    }
+    kprintf("[btrfs] PASS: busy file write preserves root/cursor before vnode access\n");
+    if (btrfs_test_open_exclusive() != 0) {
+        kprintf("[btrfs] FAIL: exclusive open admission\n"); return -20;
+    }
+    kprintf("[btrfs] PASS: second open admission refuses before lookup, quiet retry works\n");
+    if (btrfs_test_truncate_admission() != 0) {
+        kprintf("[btrfs] FAIL: truncate admission\n"); return -21;
+    }
+    kprintf("[btrfs] PASS: direct truncate refuses under open lease before vnode access\n");
+
+
 
     kprintf("[btrfs] PASS: CoW tree, SHA-256, multi-block, rename, rmdir, truncate, link, settimes, fsync\n");
     kprintf("[btrfs] PASS: SHA-256 detects on-disk corruption (RESIDUE2 T3)\n");

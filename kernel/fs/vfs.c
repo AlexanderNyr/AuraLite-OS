@@ -10,6 +10,7 @@
 /* SELFHOST SH5c: the __sync_* spellings above are tcc macros (kernel/lib/
  * atomic_compat.h); clang keeps its builtins. */
 #include "kernel/lib/atomic_compat.h"
+#include "kernel/fs/vfs_open_guard.h"
 #include "kernel/fs/vfsmount.h"   /* R2: the mount core moved out */
 #include "kernel/fs/path.h"       /* RESIDUE2 T4: lexical canonicalisation */
 #include "kernel/fs/devfs.h"     /* SH6b: devfs_ops, for vfs_fd_is_devfs() */
@@ -794,7 +795,12 @@ int vfs_realpath(const char *path, char *out, size_t out_len) {
  *   6. O_TRUNC last, only for a regular file opened writable.
  * On any failure no file is created or modified.
  */
+static int vfs_open_body(const char *path, int flags, int mode, const struct vfs_open_guard *guard);
 int vfs_open(const char *path, int flags, int mode) {
+    return vfs_open_with_guard_context(path, flags, mode, vfs_open_body);
+}
+
+static int vfs_open_body(const char *path, int flags, int mode, const struct vfs_open_guard *guard) {
     int acc = flags & O_ACCMODE;
     if (acc == 3) return -EINVAL;              /* reserved/invalid access mode */
 
@@ -879,10 +885,8 @@ int vfs_open(const char *path, int flags, int mode) {
     /* O_TRUNC: only meaningful for a regular file opened writable.  POSIX
      * leaves O_TRUNC without write access undefined — we ignore it there. */
     if ((flags & O_TRUNC) && writable && vn->type == VFS_TYPE_FILE && !created) {
-        if (vn->ops->truncate) {
-            int64_t tr = vn->ops->truncate(vn, 0);
-            if (tr < 0) return (int)vfs_wrap_err(tr, EIO);
-        }
+        int64_t tr = vfs_open_truncate_admitted(guard, vn, 0);
+        if (tr < 0) return (int)vfs_wrap_err(tr, EIO);
     }
 
     struct ofd **fd_table = current_fd_table();
@@ -1540,14 +1544,7 @@ int vfs_rename(const char *from, const char *to) {
         ENOENT);
 }
 
-int vfs_truncate(const char *path, uint64_t new_size) {
-    struct vnode *vn = resolve_path(path);
-    if (!vn) return -ENOENT;
-    if (!vn->ops->truncate) return -EINVAL;
-    int r = (int)vfs_wrap_err(vn->ops->truncate(vn, new_size), EIO);
-    if (r == 0) vfs_stamp_modified(vn);
-    return r;
-}
+#include "kernel/fs/vfs_truncate_path.h"
 
 int vfs_mkfifo(const char *path, uint32_t mode) {
     if (!path || path[0] != '/') return -EINVAL;

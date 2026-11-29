@@ -87,6 +87,12 @@ il_send_prompt "btrfsck"
 il_send_prompt "rm /btrfs/sub/hard.txt"
 il_send_prompt "rm /btrfs/sub/f2.txt"
 il_send_prompt "rmdir /btrfs/sub"
+# btrfsck is a destructive self-test, not a read-only checker. Its first
+# run leaves these owned fixtures. Clean ONLY them on this disposable image
+# so the second run actually executes, instead of failing create/EEXIST.
+il_send_prompt "rm /btrfs/test_btrfs.dat"
+il_send_prompt "rm /btrfs/multi.bin"
+il_send_prompt "rm /btrfs/trunc.bin"
 il_send_prompt "btrfsck"
 il_send_prompt "ls /btrfs"
 
@@ -111,10 +117,10 @@ il_assert_grep "$LOG1" "\[btrfs\] PASS:"                  "btrfs CoW/SHA-256 sel
 # match: the parens in "(RESIDUE2 T3)" defeat grep -E (known lib.sh issue).
 il_assert_grep_fixed "$LOG1" "[btrfs] PASS: SHA-256 detects on-disk corruption (RESIDUE2 T3)" \
                                                           "SHA-256 catches on-disk corruption"
-il_assert_grep "$LOG1" "btrfsck: clean"                  "btrfsck builtin reports clean"
+il_assert_count "$LOG1" "btrfsck: clean" 2               "both btrfsck invocations completed clean"
 il_assert_grep "$LOG1" "\[btrfs\] unlink: removed 'sub/f2.txt'" "last link unlink"
 il_assert_grep "$LOG1" "\[btrfs\] rmdir: removed 'sub'"  "rmdir on btrfs"
-il_assert_grep "$LOG1" "btrfsck: clean"                  "btrfsck clean (after deletions)"
+il_assert_no_grep "$LOG1" '\[btrfs\] FAIL:|btrfsck: INCONSISTENT|\[bsod\]|KERNEL EXCEPTION' 'no hidden self-test or kernel failure'
 
 # ---- Pass 2: clean remount, no reformat, empty-root persistence ----
 LOG2="$IL_LOGDIR/btrfs_p2.log"
@@ -131,4 +137,13 @@ il_assert_grep "$LOG1" '\[btrfs\] PASS: pinned vnode identity, unlink/recreate, 
 
 il_assert_grep "$LOG1" '\[aurafs\] checkpoint: backend readback verified; barriers=device-FLUSH durability=WEAK, history retained' 'checkpoint uses advertised AHCI device FLUSH and backend readback'
 
+il_assert_count "$LOG1" '\[btrfs\] PASS: remount refuses live vnode/snapshot pins, current mount preserved' 2 'both self-tests preserve the active filesystem on busy remount'
+il_assert_count "$LOG1" '\[btrfs\] PASS: VFS open admission excludes reinit, exclusive reinit excludes open' 2 'both self-tests exercise the open/reinit admission barrier'
+il_assert_count "$LOG1" '\[btrfs\] PASS: busy snapshot API preserves token/registry/output until retry' 2 'both self-tests exercise fail-closed snapshot admission'
+il_assert_count "$LOG1" '\[btrfs\] PASS: busy audit preserves report under open/exclusive admission' 2 'both self-tests exercise fail-closed audit admission'
+il_assert_count "$LOG1" '\[btrfs\] PASS: busy checkpoint sync preserves publication state' 2 'both self-tests exercise fail-closed checkpoint sync admission'
+il_assert_count "$LOG1" '\[btrfs\] PASS: busy file read preserves output before vnode access' 2 'both self-tests exercise fail-closed file read admission'
+il_assert_count "$LOG1" '\[btrfs\] PASS: busy file write preserves root/cursor before vnode access' 2 'both self-tests exercise fail-closed file write admission'
+il_assert_count "$LOG1" '\[btrfs\] PASS: second open admission refuses before lookup, quiet retry works' 2 'both self-tests exercise exclusive open admission'
+il_assert_count "$LOG1" '\[btrfs\] PASS: direct truncate refuses under open lease before vnode access' 2 'both self-tests exercise direct truncate admission'
 il_summary

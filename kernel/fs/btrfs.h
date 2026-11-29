@@ -37,18 +37,36 @@
  * Mount point: /btrfs — see kernel.c.
  */
 
+/* Serialized/quiescent callers only. -EBUSY for any active OFD vnode ref or
+ * registered snapshot pin, preserving the old mount WITHOUT device I/O or
+ * cache/epoch/pool reset. VFS vfs_open handoff leases also exclude reinit.
+ * Snapshot API also takes exclusive admission. Other raw/path operations
+ * still require external serialization;
+ * this does not serialize shared scratch or every in-flight operation.
+ * Once pins are gone, an actual mount attempt can still fail and unmount. */
 int  btrfs_init(int prefer_port);
 int  btrfs_self_test(void);
 
-/* Volatile, serialized kernel API, NOT persistent or a userspace ABI.
+/* Volatile kernel API, NOT persistent or a userspace ABI.
  * Paths are filesystem-relative. Fields are opaque; no authorization boundary
- * against malicious kernel callers. Caller serializes with ALL FS operations.
+ * against malicious kernel callers. Snapshot API calls exclude each other,
+ * init and VFS-open handoff. Caller STILL serializes with all OTHER operations
+ * (namespace/attributes/lookup, port paths). Driver read/write/truncate take
+ * admission, as do audit/checkpoint sync. No all-operation scratch proof.
+ * All four API calls return -EBUSY if admission conflicts, before touching
+ * input/output/registry/cache/device. Retry later; no waiting/fairness promise.
+ * Caller owns token/output storage: no concurrent mutation of the same bytes
+ * by non-API code. No callbacks/reentry while a snapshot operation is active.
  * At most AURAFS_MAX_SNAPSHOTS active handles. Create rejects an output address
  * already owning a live handle (no overwrite/leaked pin); output is unchanged
  * on failure and need not be initialized on first use. Keep that address
  * reserved until release. Value copies are aliases, NOT independent refs:
- * releasing any exact alias invalidates them all. Double release is harmless.
- * Every mount attempt clears registrations. IDs are not reused, even across
+ * successful release of any exact alias invalidates them all. Release now
+ * returns status: 0 (also NULL/stale/double release), or -EBUSY with token and
+ * registration UNCHANGED. Check status; do not discard a busy live token.
+ * Active registrations refuse remount with -EBUSY and remain valid. Release
+ * all pins before a quiescent mount attempt; released aliases stay stale.
+ * IDs are not reused, even across
  * mount attempts; exhausting IDs fails closed until kernel restart.
  * No block reuse yet. Registry enumeration alone is NOT a safe collector:
  * future GC also needs the live/checkpoint roots and complete reachability.
@@ -64,13 +82,18 @@ int aurafs_snapshot_create(struct aurafs_snapshot *snapshot);
 int64_t aurafs_snapshot_read(const struct aurafs_snapshot *snapshot,
                              const char *path, uint64_t pos, void *buf,
                              uint64_t count);
-void aurafs_snapshot_release(struct aurafs_snapshot *snapshot);
+int aurafs_snapshot_release(struct aurafs_snapshot *snapshot);
 /* NULL/0 queries count; otherwise capacity must hold the whole set. Returns
- * count, or -1 with no output changes on error. Returns -1 when unmounted.
+ * count, or a negative error with no output changes. -1 when unmounted.
  * Enumerated tokens are aliases, not additional pins. No callbacks/reentry. */
 int aurafs_snapshot_roots(struct aurafs_snapshot *roots, uint32_t capacity);
 
-/* Read-only bounded diagnostic, serialized with every FS operation.
+/* Read-only bounded diagnostic. Exclusive lifecycle admission against init,
+ * VFS-open handoff, snapshot API and other audit calls for the WHOLE traversal.
+ * -EBUSY before allocation/state access/IO/output changes on gate conflict.
+ * Caller STILL serializes with ordinary/raw/port FS operations, including
+ * truncate/namespace/attributes/lookup; driver read/write/checkpoint sync also
+ * take admission. NOT an all-operation lock or reclaim certificate.
  * Includes live root, cache-visible checkpoint, registered snapshots and
  * up to 32 since-mount checkpoint candidates (exact root/end pairs).
  * History saturation disables audit until remount, NOT writes/sync. Success

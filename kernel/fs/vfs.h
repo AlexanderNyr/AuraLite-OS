@@ -224,6 +224,21 @@ struct vfs_ops {
      * the default a driver gets by not knowing it is weak, which is why the
      * weak ones below are the ones that say so out loud. */
     enum fs_durability durability;
+
+    /* Optional paired VFS-open handoff lease. Enter returns 0 or negative
+     * errno; failure owns nothing. Leave cannot fail. VFS holds leases from
+     * before path resolution through OFD vnode-ref publication or error.
+     * Boot-time/quiescent mount-table registration only. Not a general
+     * operation lock, and raw driver lookups do not acquire this lease.
+     * Hooks may be exclusive (AuraFS): nested/reentrant opens may EBUSY. */
+    int (*open_enter)(void *fs_data);
+    void (*open_leave)(void *fs_data);
+
+    /* Optional open/path-truncate callback ONLY under acquired lifecycle lease.
+     * Do not reacquire/release it. VFS dispatch checks its guard's ops set;
+     * direct driver truncate uses .truncate instead. Trusted kernel contract, not
+     * caller authentication or a stale-vnode/epoch validity check. */
+    int (*truncate_open)(struct vnode *vn, uint64_t new_size);
 };
 
 /* A virtual inode. */

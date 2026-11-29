@@ -12,6 +12,7 @@ static int fail_appends, fail_checkpoint, writes, allow_format = 1;
 static int append_seen, checkpoint_seen;
 static int fail_super_read, drop_super_write, partial_super_write, alter_super_write;
 static unsigned backend_super_reads;
+static unsigned all_backend_reads, capacity_probes;
 static uint64_t guard_fail_root;
 static unsigned guard_backend_reads;
 static uint64_t guard_capacity_override;
@@ -44,6 +45,7 @@ static int allow_dual;
 int fs_aurafs_dual_allowed(void) { return allow_dual; }
 static int rd(void *ctx, uint64_t lba, uint32_t n, void *buf) {
     (void)ctx;
+    all_backend_reads++;
     if (guard_fail_root && lba == guard_fail_root / 512) {
         guard_backend_reads++;
         return -EIO;
@@ -91,7 +93,7 @@ static int wr(void *ctx, uint64_t lba, uint32_t n, const void *buf) {
     }
     memcpy(disk + lba * 512, buf, n * 512); writes++; return 0;
 }
-static uint64_t capacity(void *ctx) { (void)ctx; return guard_capacity_override ? guard_capacity_override : DISK_SIZE / 512; }
+static uint64_t capacity(void *ctx) { (void)ctx; capacity_probes++; return guard_capacity_override ? guard_capacity_override : DISK_SIZE / 512; }
 static void seal(uint8_t *sb) {
     ksha256(sb, BTRFS_CSUM_OFFSET, sb + BTRFS_CSUM_OFFSET);
 }
@@ -196,13 +198,13 @@ static void test_snapshots(void) {
     assert(aurafs_snapshot_read(&a, "snapdir/file", 0, out, sizeof(out)) == sizeof(out));
 
     struct aurafs_snapshot released = a;
-    aurafs_snapshot_release(&released);
+    assert(aurafs_snapshot_release(&released) == 0);
     assert(aurafs_snapshot_read(&released, "snapdir/file", 0, out, 10) < 0);
-    aurafs_snapshot_release(NULL);
+    assert(aurafs_snapshot_release(NULL) == 0);
     assert(aurafs_snapshot_read(NULL, "snapdir/file", 0, out, 10) < 0);
     assert(aurafs_snapshot_read(&a, "snapdir/file", 0, out, 10) < 0);
     stale_snapshot = b;
-    aurafs_snapshot_release(&a); aurafs_snapshot_release(&b);
+    assert(aurafs_snapshot_release(&a) == 0); assert(aurafs_snapshot_release(&b) == 0);
     puts("AuraFS M6b: PASS (zero-copy snapshots, multi-block old/new versions, truncate/rename/unlink, bounds, checksum, release)");
 }
 
@@ -237,26 +239,26 @@ static void test_snapshot_registry(void) {
     /* Mutated fields cannot read or unregister a real root. */
     extra = tokens[0]; extra.root_lba += BTRFS_NODE_SIZE;
     assert(aurafs_snapshot_read(&extra, "snapdir/file", 0, out, sizeof(out)) < 0);
-    aurafs_snapshot_release(&extra);
+    assert(aurafs_snapshot_release(&extra) == 0);
     assert(aurafs_snapshot_roots(NULL, 0) == AURAFS_MAX_SNAPSHOTS);
     extra = tokens[0]; extra.allocation_end += BTRFS_NODE_SIZE;
-    aurafs_snapshot_release(&extra);
+    assert(aurafs_snapshot_release(&extra) == 0);
     extra = tokens[0]; extra.mount_epoch++;
-    aurafs_snapshot_release(&extra);
+    assert(aurafs_snapshot_release(&extra) == 0);
     extra = tokens[0]; extra.registration_id = 0;
-    aurafs_snapshot_release(&extra);
+    assert(aurafs_snapshot_release(&extra) == 0);
     assert(aurafs_snapshot_roots(NULL, 0) == AURAFS_MAX_SNAPSHOTS);
     /* Enumeration/copies are aliases, not extra references. */
     struct aurafs_snapshot stale = tokens[0];
-    aurafs_snapshot_release(&roots[0]);
+    assert(aurafs_snapshot_release(&roots[0]) == 0);
     assert(aurafs_snapshot_roots(NULL, 0) == AURAFS_MAX_SNAPSHOTS - 1);
     assert(aurafs_snapshot_read(&tokens[0], "snapdir/file", 0, out, sizeof(out)) < 0);
     assert(aurafs_snapshot_create(&tokens[0]) == 0);
     assert(tokens[0].registration_id != stale.registration_id);
-    aurafs_snapshot_release(&stale); /* stale alias must not free reused slot */
+    assert(aurafs_snapshot_release(&stale) == 0); /* stale alias must not free reused slot */
     assert(aurafs_snapshot_roots(NULL, 0) == AURAFS_MAX_SNAPSHOTS);
     for (unsigned i = 0; i < AURAFS_MAX_SNAPSHOTS; i++) {
-        aurafs_snapshot_release(&tokens[i]); aurafs_snapshot_release(&tokens[i]);
+        assert(aurafs_snapshot_release(&tokens[i]) == 0); assert(aurafs_snapshot_release(&tokens[i]) == 0);
     }
     assert(aurafs_snapshot_roots(NULL, 0) == 0);
     /* ID exhaustion fails closed and leaves output untouched. */
@@ -301,7 +303,7 @@ static void test_reachability(void) {
     bm.tree_root_lba = saved_root;
     assert(aurafs_reachability_audit(&report) == 0);
     uint64_t pinned = report.metadata_blocks + report.data_blocks;
-    aurafs_snapshot_release(&pin);
+    assert(aurafs_snapshot_release(&pin) == 0);
     assert(aurafs_reachability_audit(&report) == 0);
     assert(report.metadata_blocks + report.data_blocks == pinned - 3);
     bm.tree_root_lba = root;
@@ -612,7 +614,7 @@ static void test_batched_writes(void) {
 #else
     assert(aurafs_verify_stats.batch_fast == 0);
 #endif
-    aurafs_snapshot_release(&old);
+    assert(aurafs_snapshot_release(&old) == 0);
     puts("AuraFS M6e: PASS (bounded multi-chunk batches, cross-leaf fallback, byte-exact overwrite/snapshot, unpublished failed metadata, retry)");
 }
 
@@ -1029,6 +1031,88 @@ static void test_publication_envelope(void) {
     puts("AuraFS M6t: PASS (v2 allocator/remount ceiling, last block/ENOSPC, no checkpoint queue on candidate SHA/type/read/OOM/geometry rejection, corrected retry, exact-cap sparse remount, legacy ceiling unchanged)");
 }
 
+struct remount_fingerprint { uint8_t digest[9][KSHA256_DIGEST_SIZE]; };
+static void remount_fingerprint(struct remount_fingerprint *out) {
+    memset(out, 0, sizeof(*out));
+    ksha256(&bm, sizeof(bm), out->digest[0]);
+    ksha256(bv4pool, sizeof(bv4pool), out->digest[1]);
+    ksha256(aurafs_snapshots, sizeof(aurafs_snapshots), out->digest[2]);
+    ksha256(aurafs_checkpoint_history, sizeof(aurafs_checkpoint_history), out->digest[3]);
+    ksha256(bscratch, BTRFS_NODE_SIZE, out->digest[4]);
+    ksha256(bdatabuf, BTRFS_NODE_SIZE, out->digest[5]);
+    ksha256(&aurafs_verify_stats, sizeof(aurafs_verify_stats), out->digest[6]);
+#if AURAFS_VERIFY_CACHE_SLOTS > 0
+    ksha256(aurafs_verified, sizeof(aurafs_verified), out->digest[7]);
+#endif
+    uint64_t values[] = {aurafs_mount_epoch, aurafs_snapshot_id, aurafs_checkpoint_count,
+                         aurafs_checkpoint_overflow};
+    ksha256(values, sizeof(values), out->digest[8]);
+}
+static void remount_must_be_busy(int port) {
+    struct remount_fingerprint before, after;
+    unsigned reads = all_backend_reads, probes = capacity_probes;
+    int attempts = format_write_count, barriers = flush_calls;
+    uint64_t hits, misses, hits_after, misses_after;
+    bc_get_stats(&hits, &misses); remount_fingerprint(&before);
+    assert(btrfs_init(port) == -EBUSY);
+    remount_fingerprint(&after); bc_get_stats(&hits_after, &misses_after);
+    assert(!memcmp(&before, &after, sizeof(before)));
+    assert(all_backend_reads == reads && capacity_probes == probes);
+    assert(format_write_count == attempts && flush_calls == barriers);
+    assert(hits_after == hits && misses_after == misses);
+}
+static void test_remount_admission(void) {
+    for (int dual = 0; dual <= 1; dual++) {
+        format_fault_reset(); allow_dual = dual; assert(btrfs_init(0) == 0);
+        struct vnode *old = btrfs_create(NULL, "remount-live");
+        assert(old && btrfs_write(old, 0, "OLD", 3) == 3);
+        old->vfs_refs = 2; /* two modeled OFDs; dup/fork share an OFD */
+        remount_must_be_busy(0); remount_must_be_busy(-1);
+        old->vfs_refs--; remount_must_be_busy(0);
+        assert(btrfs_unlink(NULL, "remount-live") == 0);
+        struct vnode *fresh = btrfs_create(NULL, "remount-live");
+        assert(fresh && fresh != old && btrfs_write(fresh, 0, "NEW", 3) == 3);
+        remount_must_be_busy(0); /* last unlinked OFD remains a live owner */
+        char bytes[8]; assert(btrfs_read(old, 0, bytes, sizeof(bytes)) == 3 && !memcmp(bytes, "OLD", 3));
+        old->vfs_refs--;
+        struct vnode *dir = btrfs_lookup(NULL, ""); assert(dir);
+        dir->vfs_refs++; remount_must_be_busy(0); dir->vfs_refs--;
+        /* Every slot is checked even if cache validity/path flags are false. */
+        for (unsigned i = 0; i < BTRFS_MAX_OPEN_VNODES; i++) {
+            int valid = bv4pool[i].in_use;
+            bv4pool[i].in_use = 0; bv4pool[i].vnode.vfs_refs = 1;
+            remount_must_be_busy(0);
+            bv4pool[i].vnode.vfs_refs = 0; bv4pool[i].in_use = valid;
+        }
+        struct aurafs_snapshot pins[AURAFS_MAX_SNAPSHOTS];
+        for (unsigned i = 0; i < AURAFS_MAX_SNAPSHOTS; i++)
+            assert(aurafs_snapshot_create(&pins[i]) == 0);
+        remount_must_be_busy(0);
+        for (unsigned i = 0; i + 1 < AURAFS_MAX_SNAPSHOTS; i++) assert(aurafs_snapshot_release(&pins[i]) == 0);
+        remount_must_be_busy(0); /* final registry slot blocks on its own */
+        struct aurafs_snapshot alias = pins[AURAFS_MAX_SNAPSHOTS - 1];
+        assert(aurafs_snapshot_read(&alias, "remount-live", 0, bytes, sizeof(bytes)) == 3 && !memcmp(bytes, "NEW", 3));
+        fail_super_read = 1; allow_format = 1; remount_must_be_busy(0); fail_super_read = 0;
+        assert(aurafs_snapshot_release(&alias) == 0); /* exact alias consumes final pin */
+        assert(aurafs_snapshot_roots(NULL, 0) == 0);
+        assert(btrfs_sync(NULL) == 0);
+        uint64_t epoch = aurafs_mount_epoch, id = aurafs_snapshot_id;
+        unsigned probes = capacity_probes;
+        allow_format = allow_dual = 0;
+        assert(btrfs_init(0) == 0 && bm.dual == dual && aurafs_mount_epoch == epoch + 1);
+        assert(aurafs_snapshot_id == id && capacity_probes > probes);
+        assert(aurafs_snapshot_read(&pins[AURAFS_MAX_SNAPSHOTS - 1], "remount-live", 0, bytes, sizeof(bytes)) < 0);
+        fresh = btrfs_lookup(NULL, "remount-live");
+        assert(fresh && btrfs_read(fresh, 0, bytes, sizeof(bytes)) == 3 && !memcmp(bytes, "NEW", 3));
+        /* Quiet admission is NOT a promise that an actual mount can succeed.
+         * With no pins, unreadable media takes the normal failed-mount path. */
+        bc_init(); fail_super_read = 1;
+        assert(btrfs_init(0) < 0 && !bm.mounted); fail_super_read = 0;
+        assert(btrfs_init(0) == 0 && bm.dual == dual);
+    }
+    puts("AuraFS M6u: PASS (legacy/v2 remount EBUSY, all 64 vnode slots/directories/unlinked refs, final snapshot/alias release, exact state+cache preservation, zero device probes/IO, quiet retry and genuine mount failure)");
+}
+
 int main(void) {
     assert(fsbench_elapsed_us(10, 990000000, 11, 10000000) == 20000);
     assert(fsbench_elapsed_us(10, 10000000, 10, 30000000) == 20000);
@@ -1095,6 +1179,10 @@ int main(void) {
     uint64_t persisted_cursor = bm.next_free_block;
     assert(aurafs_snapshot_create(&stale_snapshot) == 0);
     uint64_t pre_mount_id = stale_snapshot.registration_id;
+    struct aurafs_snapshot expired_pin = stale_snapshot;
+    assert(btrfs_init(0) == -EBUSY && bm.mounted);
+    assert(aurafs_snapshot_release(&stale_snapshot) == 0);
+    stale_snapshot = expired_pin; /* released alias, NOT an active registration */
     bc_init();
     allow_format = 0;
     assert(btrfs_init(0) == 0);
@@ -1107,9 +1195,9 @@ int main(void) {
     assert(fresh.registration_id > pre_mount_id);
     uint8_t stale_byte;
     assert(aurafs_snapshot_read(&stale_snapshot, "snapdir/file", 0, &stale_byte, 1) < 0);
-    aurafs_snapshot_release(&stale_snapshot);
+    assert(aurafs_snapshot_release(&stale_snapshot) == 0);
     assert(aurafs_snapshot_roots(NULL, 0) == 1);
-    aurafs_snapshot_release(&fresh);
+    assert(aurafs_snapshot_release(&fresh) == 0);
     uint8_t expired[10];
     assert(aurafs_snapshot_read(&stale_snapshot, "snapdir/file", 0, expired, sizeof(expired)) < 0);
     uint8_t recovered[100]; uint32_t recovered_size;
@@ -1169,6 +1257,9 @@ int main(void) {
     int saved_writes = writes;
     struct aurafs_snapshot before_failed_mount;
     assert(aurafs_snapshot_create(&before_failed_mount) == 0);
+    assert(btrfs_init(0) == -EBUSY && bm.mounted);
+    assert(aurafs_snapshot_roots(NULL, 0) == 1);
+    assert(aurafs_snapshot_release(&before_failed_mount) == 0);
     assert(btrfs_init(0) != 0 && !bm.mounted);
     assert(aurafs_snapshot_roots(NULL, 0) < 0);
     assert(aurafs_checkpoint_count == 0 && !aurafs_checkpoint_overflow);
@@ -1182,5 +1273,6 @@ int main(void) {
     test_dual_format_interruptions();
     test_selected_root_guard();
     test_publication_envelope();
+    test_remount_admission();
     return 0;
 }
