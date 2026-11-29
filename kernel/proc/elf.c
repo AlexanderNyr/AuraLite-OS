@@ -16,6 +16,8 @@
 #include "kernel/lib/string.h"
 #include "kernel/lib/kprintf.h"
 #include "kernel/boot_info.h"
+#include "kernel/mm/aspace.h"
+#include "kernel/lib/spinlock.h"
 
 #define ELF_TAG "[elf]  "
 
@@ -133,6 +135,20 @@ static uint64_t elf_page_flags(uint32_t p_flags) {
     uint64_t flags = PAGE_FLAG_PRESENT | PAGE_FLAG_USER;
     if (p_flags & PF_W) flags |= PAGE_FLAG_WRITABLE;
     if (!(p_flags & PF_X)) flags |= PAGE_FLAG_NO_EXEC;
+    return flags;
+}
+
+/*
+ * Describe an already-loaded PT_LOAD segment in the VMA metadata.
+ * ELF permissions and VMA permissions use different flag namespaces.
+ */
+static uint32_t elf_vma_flags(uint32_t p_flags) {
+    uint32_t flags = VMA_ANON;
+
+    if (p_flags & PF_R) flags |= VMA_READ;
+    if (p_flags & PF_W) flags |= VMA_WRITE;
+    if (p_flags & PF_X) flags |= VMA_EXEC;
+
     return flags;
 }
 
@@ -270,6 +286,12 @@ uint64_t elf_load_at(const void *image, uint64_t size, uint64_t bias,
         return 0;
     }
 
+    tcb_t *owner = sched_current();
+    if (!owner || !owner->aspace) {
+        kprintf(ELF_TAG "no owning address space\n");
+        return 0;
+    }
+
     const struct elf64_phdr *phdrs =
         (const struct elf64_phdr *)((const uint8_t *)image + eh->e_phoff);
 
@@ -303,17 +325,20 @@ uint64_t elf_load_at(const void *image, uint64_t size, uint64_t bias,
                  * binaries never noticed: nothing native calls mprotect
                  * on its own image.  ANON rather than FILE: there is no
                  * ofd to read from, the bytes are already in place. */
-                tcb_t *owner = sched_current();
-                if (owner) {
-                    uint32_t vflags = VMA_ANON;
-                    if (phdrs[i].p_flags & PF_R) vflags |= VMA_READ;
-                    if (phdrs[i].p_flags & PF_W) vflags |= VMA_WRITE;
-                    if (phdrs[i].p_flags & PF_X) vflags |= VMA_EXEC;
-                    uint64_t vf = spinlock_acquire_irqsave(&owner->vma_lock);
-                    (void)vma_insert(&owner->vma_list,
-                                     align_down_page(bias + phdrs[i].p_vaddr),
-                                     end, vflags, NULL, 0);
-                    spinlock_release_irqrestore(&owner->vma_lock, vf);
+                uint32_t vflags = elf_vma_flags(phdrs[i].p_flags);
+
+                uint64_t vf =
+                    spinlock_acquire_irqsave(&owner->aspace->vma_lock);
+
+                int vr = vma_insert(&owner->aspace->vma_list,
+                                    align_down_page(bias + phdrs[i].p_vaddr),
+                                    end, vflags, NULL, 0);
+
+                spinlock_release_irqrestore(&owner->aspace->vma_lock, vf);
+
+                if (vr != 0) {
+                    kprintf(ELF_TAG "failed to register segment VMA\n");
+                    return 0;
                 }
             }
             /* Fallback AT_PHDR: the PT_LOAD whose file range covers e_phoff

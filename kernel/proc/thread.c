@@ -271,9 +271,10 @@ static void setup_initial_stack(tcb_t *tcb, void (*fn)(void *), void *arg) {
 }
 
 /* FIX_R3: kthread_create() is split into create and publish.  Callers that
- * must initialise TCB fields beyond the baked-in defaults (clone/fork/
- * spawn set pml4_phys, fork_user_*, tls_base, fd tables, credentials AFTER
- * creation) MUST use kthread_create_unstarted() + kthread_start() around
+ * must initialise TCB fields beyond the baked-in defaults (clone/fork/spawn
+ * set address_space, the temporary pml4_phys mirror, fork_user_*, tls_base,
+ * fd tables and credentials AFTER creation) MUST use
+ * kthread_create_unstarted() + kthread_start() around
  * their initialisation: a plain kthread_create() enqueues the TCB onto a
  * run queue immediately, and on SMP a REMOTE cpu is not stopped by the
  * caller's local cli — it could steal and run the half-initialised thread.
@@ -309,7 +310,6 @@ tcb_t *kthread_create_unstarted(void (*fn)(void *), void *arg,
      * the thread becomes visible on any run queue. */
     tcb->switch_parked = 1;
     tcb->on_queue      = 0;   /* queue claim is untaken until the enqueue below */
-    spinlock_init(&tcb->vma_lock);
     /* Default: each new task is its own process group and session leader.
      * fork()/spawn() override pgid/sid to inherit from the parent; setsid()/
      * setpgid() change them explicitly (P6). */
@@ -593,12 +593,58 @@ int64_t do_wait4_pid(int64_t pid, int64_t *exit_code) {
 
 static void close_process_fds(tcb_t *t) {
     if (!t) return;
+
     /* FD tables are shared per thread group: each exiting thread drops one
-     * reference; the LAST one closes every fd.  A lone process therefore
-     * behaves exactly as before, and one thread's exit never yanks the
-     * group's files out from under its siblings (Linux semantics). */
+     * reference; the LAST one closes every fd. */
     fdtab_unref(t->fdtab);
     t->fdtab = NULL;
+}
+
+/*
+ * Abort a thread that was created with kthread_create_unstarted() but has
+ * not yet been published through kthread_start().
+ *
+ * This is deliberately separate from thread_exit()/thread_reap_zombies():
+ * an unpublished thread has never run, has no scheduler context to switch
+ * away from, and must not enter the zombie lifecycle.
+ *
+ * Address-space ownership is NOT handled here. Callers must release and
+ * clear the TCB's owning address_space reference (and its non-owning PML4
+ * mirror) before invoking this function.
+ */
+int thread_abort_unstarted(tcb_t *tcb) {
+    if (!tcb)
+        return -EINVAL;
+
+    /* Never free a thread that might be visible to a scheduler CPU. */
+    if (tcb->state != THREAD_READY ||
+        tcb->switch_parked == 0 ||
+        tcb->on_queue != 0 ||
+        tcb->aspace != NULL ||
+        tcb->pml4_phys != 0) {
+        kprintf("[thread] refusing to abort published thread "
+                "'%s' (tid %llu)\n",
+                tcb->name, (unsigned long long)tcb->id);
+        return -EINVAL;
+    }
+
+    /* Normally an unstarted child has not been linked yet. Keep this
+     * defensive unlink so abort remains safe if a caller linked it early. */
+    if (tcb->parent) {
+        proc_children_unlink(tcb->parent, tcb);
+        tcb->parent = NULL;
+    }
+
+    /* Remove the TCB from global lookup before releasing its memory. */
+    thread_deregister_tcb(tcb);
+
+    /* Release resources allocated by kthread_create_unstarted(). */
+    close_process_fds(tcb);
+    thread_free_kernel_stack(tcb);
+
+    memset(tcb, 0, sizeof(*tcb));
+    slab_free(tcb_cache, tcb);
+    return 0;
 }
 
 static void zombie_enqueue(tcb_t *t) {
@@ -665,59 +711,30 @@ void thread_reap_zombies(void) {
 
     spinlock_release_irqrestore(&zombie_lock, rz);
 
-    while (reap) {
+        while (reap) {
         tcb_t *z = reap;
         reap = z->next;
+
+        /* Every TCB owns exactly one address_space reference.  The object
+         * itself owns the PML4 and VMA list; the last release destroys both.
+         * Keep pml4_phys only as a temporary, non-owning scheduler mirror
+         * until G1b.3 removes that field. */
         uint64_t reaped_frames = 0;
-        /* RESIDUE3 C2: EVERY dead thread drops its address-space reference —
-         * the old `!z->is_pthread` guard was the whole defect.  clone(CLONE_VM)
-         * threads share one PML4 with their group, so the free belongs to the
-         * LAST owner, whichever thread that turns out to be; skipping pthreads
-         * here meant the group's page tables were released only when the
-         * non-pthread TCB happened to be reaped last.  aspace_put() answers
-         * "was I the last owner?" and the free below runs only then. */
-        unsigned zrefs_after = 0;
-        int      z_owns_last = 0;
-        if (z->pml4_phys) {
-            uint64_t kpml4 = paging_get_kernel_pml4();
-            if (z->pml4_phys != kpml4) {
-                z_owns_last = aspace_put(z->pml4_phys);
-                zrefs_after = (unsigned)aspace_refs(z->pml4_phys);
+        uint32_t zrefs_after = 0;
+        if (z->aspace) {
+            address_space_t *dead_as = z->aspace;
+            z->aspace = NULL;
+            if (z->pml4_phys != dead_as->pml4_phys) {
+                kprintf("[thread] WARN: TCB/aspace PML4 mirror mismatch "
+                        "(tid %llu)\n", (unsigned long long)z->id);
             }
-        }
-        if (z->pml4_phys && z_owns_last) {
-            /* Full user-half reaping.  A zombie is not running anywhere, but
-             * with SMP the CPU doing the reaping may itself be executing on
-             * the zombie's CR3 from kernel context (e.g. the thread exited on
-             * this CPU and sched_yield() reaped it immediately): switch to the
-             * kernel PML4 first so the walk/free never tears down the active
-             * CR3.  The next user dispatch will load that thread's
-             * pml4_phys again. */
-            uint64_t cur_cr3 = read_cr3() & PAGE_ADDR_MASK;
-            uint64_t kpml4   = paging_get_kernel_pml4();
-            if (z->pml4_phys != kpml4) {
-                if (cur_cr3 == z->pml4_phys) {
-                    paging_switch_to(kpml4);
-                }
-                /* VMA ownership stays per-process: a CLONE_VM sibling points
-                 * at the group leader's list, so only a non-pthread TCB frees
-                 * it (the documented residue in clone.c stands). */
-                if (!z->is_pthread) {
-                    vma_free_all(&z->vma_list);
-                }
-                reaped_frames = paging_free_address_space(z->pml4_phys);
-                /* The freed frames go straight back to the PMM and can be
-                 * re-allocated at once; other CPUs may still hold this dead
-                 * space's VA->frame translations in their TLBs (no PCID
-                 * tagging), where they would alias whatever the frames are
-                 * reused for.  RESIDUE2 T1: use the precise O5 shootdown —
-                 * the per-CPU CR3 filters it to exactly the CPUs that ran
-                 * (or still run) this address space — instead of a raw
-                 * broadcast IPI to every remote CPU. */
-                if (smp_get_cpu_count() > 1) {
-                    tlb_shootdown_range(z->pml4_phys, 0, 0);
-                }
-            }
+            z->pml4_phys = 0;
+            reaped_frames = address_space_release(dead_as, &zrefs_after);
+        } else if (z->pml4_phys != 0) {
+            /* A user TCB without its owning object violates G1b.1.  Do not
+             * free the raw root here: its ownership cannot be established. */
+            kprintf("[thread] ERROR: TCB %llu has PML4 without address_space\n",
+                    (unsigned long long)z->id);
             z->pml4_phys = 0;
         }
         /* RESIDUE2 T1: leave the parent/child process table before the TCB

@@ -15,9 +15,9 @@
  * The TCB's first field MUST be `rsp` (offset 0) so that context_switch
  * (context.asm) can save/load it with a single [rdi]/[rsi] access.
  *
- * Phase 15 extension: per-process address spaces. A user process has its own
- * PML4 (pml4_phys != 0); kernel threads share the kernel's address space
- * (pml4_phys == 0).
+ * G1b: user threads own one reference to address_space.  pml4_phys is a
+ * temporary, non-owning mirror used by the pre-G1b.3 scheduler/procfs paths;
+ * kernel threads keep it zero.
  */
 
 #define THREAD_NAME_MAX    64
@@ -51,6 +51,8 @@ struct sh_brk {
 
 struct fdtab;
 
+struct address_space;
+
 typedef struct tcb {
     uint64_t  rsp;               /* offset 0: saved stack pointer            */
     void     *kernel_stack;      /* base of the usable stack                 */
@@ -65,7 +67,8 @@ typedef struct tcb {
     void     *arg;               /* argument passed to entry                 */
     struct tcb *next;            /* run-queue linkage (singly-linked)        */
     /* ---- Process fields (per-process address spaces) ---- */
-    uint64_t  pml4_phys;         /* this process's PML4 physical addr (0=kernel) */
+    uint64_t  pml4_phys;         /* non-owning mirror of aspace->pml4_phys; G1b.3 removes */
+    struct address_space *aspace; /* sole owning reference; NULL for kernel threads */
     int       exit_code;         /* exit status for wait4                    */
     struct tcb *parent;          /* parent process (NULL for kernel threads) */
     /*
@@ -101,9 +104,6 @@ typedef struct tcb {
                                   * GetArcProp).  Created lazily on the
                                   * first clone(CLONE_VM), refcounted, freed
                                   * when the last group member is reaped. */
-    uint64_t  mmap_next;         /* Next anonymous mmap hint address */
-    struct vma  *vma_list;       /* sorted list of virtual memory areas */
-    spinlock_t  vma_lock;        /* protects vma_list */
 
     /* Saved user-mode return frame used by fork()'s child to re-enter user
      * space at the exact instruction that issued the SYSCALL.  Recorded by
@@ -358,14 +358,26 @@ uint64_t thread_zombies_reaped_total(void);
 tcb_t *kthread_create(void (*fn)(void *), void *arg, const char *name);
 
 /* FIX_R3: two-step thread creation for callers that must initialise TCB
- * fields (pml4_phys, fork_user_*, tls_base, user_gs_base, fd tables,
- * credentials) before the thread may be scheduled anywhere on SMP.
+ * fields (aspace/pml4_phys mirror, fork_user_*, tls_base, user_gs_base,
+ * fd tables, credentials) before the thread may be scheduled anywhere on SMP.
  * kthread_create_unstarted()
  * returns a fully-formed but UNPUBLISHED TCB; kthread_start() enqueues it.
  * After kthread_start() returns the thread can run on any cpu. */
 tcb_t *kthread_create_unstarted(void (*fn)(void *), void *arg,
                                 const char *name);
 void kthread_start(tcb_t *tcb);
+
+/*
+ * Destroy a thread created by kthread_create_unstarted() but not yet
+ * published with kthread_start().
+ *
+ * Releases the TCB's registry entry, FD-table reference and kernel stack.
+ * Address-space and process-specific resources remain the caller's
+ * responsibility.
+ *
+ * Returns 0 on success, -EINVAL if the TCB is not an unpublished thread.
+ */
+int thread_abort_unstarted(tcb_t *tcb);
 
 /*
  * Terminate the current thread.  Marks it THREAD_DEAD, wakes any waiting

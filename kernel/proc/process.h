@@ -6,8 +6,8 @@
 /*
  * Per-process address space management: fork, execve, wait4.
  *
- * Each user process gets its own PML4 (stored in the TCB's pml4_phys field).
- * The scheduler switches CR3 during context_switch based on pml4_phys.
+ * Each user process owns one address_space reference.  The TCB's pml4_phys
+ * is a temporary, non-owning mirror consumed by the pre-G1b.3 scheduler.
  */
 
 /* fork(): clone the current process's address space + TCB.

@@ -86,18 +86,30 @@ static int map_user_stack(uint64_t stack_top) {
  * cleanly via SYS_EXIT → thread_exit().
  */
 static void user_test_thread(void *arg) {
-    (void)arg;
-
     uint64_t shell_pml4 = paging_new_address_space();
     if (shell_pml4 == 0) {
         kprintf("[user] FAIL: could not create address space\n");
         return;
     }
-    paging_switch_to(shell_pml4);
+
+    address_space_t *shell_as = address_space_create(shell_pml4);
+    if (!shell_as) {
+        (void)paging_free_address_space(shell_pml4);
+        kprintf("[user] FAIL: could not create address-space metadata\n");
+        return;
+    }
 
     tcb_t *cur = sched_current();
-    if (cur) cur->pml4_phys = shell_pml4;
-    aspace_get(shell_pml4);      /* RESIDUE3 C2: first owner of this space */
+    if (!cur) {
+        (void)address_space_release(shell_as, NULL);
+        return;
+    }
+
+    cur->aspace = shell_as; /* transfer the constructor's initial reference */
+    cur->pml4_phys = shell_as->pml4_phys; /* G1b.3 scheduler mirror */
+
+    /* Switching CR3 changes execution context, not ownership references. */
+    paging_switch_to(shell_as->pml4_phys);
 
     uint64_t init_brk = 0;
     uint64_t entry = elf_load(init_bin, init_bin_size, &init_brk, NULL, NULL);

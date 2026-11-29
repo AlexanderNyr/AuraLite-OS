@@ -23,6 +23,7 @@
 #include "kernel/lib/string.h"
 #include "kernel/lib/kprintf.h"
 #include "kernel/boot_info.h"
+#include "kernel/mm/aspace.h"
 
 /* EFER (Extended Feature Enable Register) — Intel SDM Vol.3, 35.14 (AMD usage). */
 #define MSR_EFER   0xC0000080
@@ -611,10 +612,14 @@ uint64_t paging_clone_user_space(void) {
      * VMA_SHARED lookup below cannot be mid-munmap.  Lock order is
      * vma_lock -> vm_lock, matching the mprotect syscall path. */
     tcb_t *parent = sched_current();
-    uint64_t vflags = 0;
-    if (parent) {
-        vflags = spinlock_acquire_irqsave(&parent->vma_lock);
+    address_space_t *parent_as = parent ? parent->aspace : NULL;
+
+    if (!parent_as) {
+        (void)paging_free_address_space(new_pml4_phys);
+        return 0;
     }
+
+    uint64_t vflags = spinlock_acquire_irqsave(&parent_as->vma_lock);
     uint64_t vmflags = spinlock_acquire_irqsave(&vm_lock);
     int marked_cow = 0;
 
@@ -658,9 +663,10 @@ uint64_t paging_clone_user_space(void) {
                                     ((uint64_t)i2 << 21) |
                                     ((uint64_t)i1 << 12);
                     int is_shared_vma = 0;
-                    if (parent) {   /* parent's vma_lock is held for the walk */
-                        vma_t *vma = vma_find(parent->vma_list, virt);
-                        is_shared_vma = (vma && (vma->flags & VMA_SHARED)) ? 1 : 0;
+                    if (parent_as) {
+                        vma_t *vma = vma_find(parent_as->vma_list, virt);
+                        is_shared_vma =
+                            (vma && (vma->flags & VMA_SHARED)) ? 1 : 0;
                     }
 
                     if (pmm_inc_frame_ref(old_phys) != 0) goto fail;
@@ -678,9 +684,8 @@ uint64_t paging_clone_user_space(void) {
         }
     }
     spinlock_release_irqrestore(&vm_lock, vmflags);
-    if (parent) {
-        spinlock_release_irqrestore(&parent->vma_lock, vflags);
-    }
+    if (parent_as)
+        spinlock_release_irqrestore(&parent_as->vma_lock, vflags);
     /* If we just write-protected the parent's pages for COW, sibling threads
      * of the parent running on OTHER cpus with this same CR3 may still hold
      * stale WRITABLE TLB entries -- one stray write through such an entry
@@ -695,9 +700,7 @@ uint64_t paging_clone_user_space(void) {
 
 fail:
     spinlock_release_irqrestore(&vm_lock, vmflags);
-    if (parent) {
-        spinlock_release_irqrestore(&parent->vma_lock, vflags);
-    }
+    spinlock_release_irqrestore(&parent_as->vma_lock, vflags);
     (void)paging_free_address_space(new_pml4_phys);
     return 0;
 }

@@ -283,58 +283,129 @@ int page_cache_mark_dirty(struct ofd *file, uint64_t offset) {
  * file when the caller asked for one page.
  */
 int page_cache_flush_range(struct ofd *file, uint64_t start, uint64_t end) {
-    if (!file) return -1;
+    if (!file || start >= end)
+        return -1;
+
+    /*
+     * Keep the OFD alive during writeback. The caller normally owns a
+     * reference too, but this function may yield while performing I/O.
+     */
+    vfs_ofd_get(file);
+
+    struct vnode *vn = file->vn;
     uint64_t hhdm = boot_get_hhdm_offset();
     int failed = 0;
-    spinlock_acquire(&cache_lock);
-    for (int i = 0; i < PAGE_CACHE_BUCKETS; i++) {
-        for (page_cache_entry_t *curr = cache_buckets[i]; curr; curr = curr->next) {
-            if (curr->ofd != file || !curr->dirty) continue;
-            if (curr->offset < start || curr->offset >= end) continue;
-            if (!(file->vn && file->vn->ops && file->vn->ops->write)) {
-                failed = 1;
-                continue;
+
+    if (!vn || !vn->ops || !vn->ops->write) {
+        vfs_ofd_put(file);
+        return -1;
+    }
+
+    /*
+     * Never invoke filesystem write operations while holding cache_lock.
+     * Pick one dirty entry, pin its frame, clear dirty before I/O, and
+     * revalidate the entry afterwards.
+     *
+     * Clearing dirty before I/O matters: if another CPU marks the entry
+     * dirty during the write, that new dirty state must remain set.
+     */
+    for (uint32_t bucket = 0; bucket < PAGE_CACHE_BUCKETS; bucket++) {
+        uint64_t last_offset = 0;
+        int have_last = 0;
+
+        for (;;) {
+            uint64_t selected_offset = 0;
+            uint64_t selected_phys = 0;
+            int found = 0;
+
+            spinlock_acquire(&cache_lock);
+
+            page_cache_entry_t *selected = NULL;
+
+            for (page_cache_entry_t *curr = cache_buckets[bucket];
+                 curr;
+                 curr = curr->next) {
+
+                if (curr->ofd != file ||
+                    !curr->dirty ||
+                    curr->offset < start ||
+                    curr->offset >= end ||
+                    !__atomic_load_n(&curr->ready, __ATOMIC_ACQUIRE)) {
+                    continue;
+                }
+
+                if (have_last && curr->offset <= last_offset)
+                    continue;
+
+                if (!selected || curr->offset < selected->offset)
+                    selected = curr;
             }
-            void *kbuf = (void *)(uintptr_t)(hhdm + curr->phys);
-            int64_t wr = file->vn->ops->write(file->vn, curr->offset, kbuf, 4096);
-            if (wr == 4096) curr->dirty = 0;
-            else failed = 1;
+
+            if (selected) {
+                selected_offset = selected->offset;
+                selected_phys = selected->phys;
+
+                if (pmm_inc_frame_ref(selected_phys) == 0) {
+                    selected->dirty = 0;
+                    found = 1;
+                } else {
+                    failed = 1;
+                }
+            }
+
+            spinlock_release(&cache_lock);
+
+            if (!selected)
+                break;
+
+            last_offset = selected_offset;
+            have_last = 1;
+
+            if (!found)
+                continue;
+
+            void *page = (void *)(uintptr_t)(hhdm + selected_phys);
+
+            int64_t written =
+                vn->ops->write(vn, selected_offset, page, 4096);
+
+            if (written != 4096) {
+                failed = 1;
+
+                /*
+                 * Restore dirty only if this exact cache entry still
+                 * exists. A concurrent mark_dirty remains preserved too.
+                 */
+                spinlock_acquire(&cache_lock);
+
+                for (page_cache_entry_t *curr = cache_buckets[bucket];
+                     curr;
+                     curr = curr->next) {
+                    if (curr->ofd == file &&
+                        curr->offset == selected_offset &&
+                        curr->phys == selected_phys) {
+                        curr->dirty = 1;
+                        break;
+                    }
+                }
+
+                spinlock_release(&cache_lock);
+            }
+
+            /* Drop the temporary writeback pin. */
+            pmm_free_frame(selected_phys);
         }
     }
-    spinlock_release(&cache_lock);
+
+    vfs_ofd_put(file);
     return failed ? -1 : 0;
 }
 
 void page_cache_flush(struct ofd *file) {
-    /* Simple flush: iterate cache and write dirty pages back via the OFD's
-     * vnode write op.  We convert the physical address to a HHDM virtual
-     * pointer so the kernel can access the page contents. */
-    if (!file) return;
-    uint64_t hhdm = boot_get_hhdm_offset();
-    spinlock_acquire(&cache_lock);
-    for (int i = 0; i < PAGE_CACHE_BUCKETS; i++) {
-        page_cache_entry_t *curr = cache_buckets[i];
-        while (curr) {
-            if (curr->ofd == file && curr->dirty) {
-                if (file->vn && file->vn->ops && file->vn->ops->write) {
-                    void *kbuf = (void *)(uintptr_t)(hhdm + curr->phys);
-                    int64_t written = file->vn->ops->write(file->vn, curr->offset, kbuf, 4096);
-                    if (written == 4096) {
-                        curr->dirty = 0;
-                    } else {
-                        kprintf("[page_cache] flush failed for ofd=%p offset=%llu: ret=%lld\n",
-                                (void *)file,
-                                (unsigned long long)curr->offset,
-                                (long long)written);
-                    }
-                } else {
-                    kprintf("[page_cache] flush skipped for ofd=%p offset=%llu: no write op\n",
-                            (void *)file,
-                            (unsigned long long)curr->offset);
-                }
-            }
-            curr = curr->next;
-        }
+    if (!file)
+        return;
+
+    if (page_cache_flush_range(file, 0, UINT64_MAX) != 0) {
+        kprintf("[page_cache] flush failed for ofd=%p\n", (void *)file);
     }
-    spinlock_release(&cache_lock);
 }

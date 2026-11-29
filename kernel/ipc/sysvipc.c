@@ -40,6 +40,7 @@
 #include "kernel/lib/spinlock.h"
 #include "kernel/time.h"
 #include <stdint.h>
+#include "kernel/mm/aspace.h"
 
 /* Forward declaration (defined at the end of this file). */
 int cur_euid_is_root(void);
@@ -437,34 +438,44 @@ int64_t sysv_semctl(int semid, int semnum, int cmd, uint64_t arg) {
 
 /* ======================= shared memory ======================= */
 
-static uint64_t shm_alloc_addr(uint64_t hint, uint64_t len, int rnd) {
-    tcb_t *cur = sched_current();
-    extern int user_range_is_free_exported(uint64_t, uint64_t);
+static uint64_t shm_alloc_addr(address_space_t *as,
+                               uint64_t hint,
+                               uint64_t len,
+                               int rnd) {
+    if (!as || len == 0 || len > USER_MMAP_MAX - USER_MMAP_BASE)
+        return 0;
+
     if (hint != 0) {
-        uint64_t a = hint;
-        if (rnd) a &= ~(uint64_t)(PAGE_SZ - 1);
-        if (a < 0x40000000ULL || a >= 0x7FFF00000000ULL) a = 0;
-        if (a) {
-            uint64_t free_ok = 1;
-            for (uint64_t off = 0; off < len; off += PAGE_SZ)
-                if (paging_get_phys(a + off) != 0) { free_ok = 0; break; }
-            if (free_ok) return a;
+        uint64_t addr = hint;
+
+        if (rnd)
+            addr &= ~(PAGE_SZ - 1ULL);
+
+        if ((addr & (PAGE_SZ - 1ULL)) == 0 &&
+            addr >= USER_MMAP_BASE &&
+            addr < USER_MMAP_MAX &&
+            len <= USER_MMAP_MAX - addr &&
+            vma_range_is_free(as->vma_list, addr, addr + len)) {
+            return addr;
         }
     }
-    /* Auto: scan the mmap region. */
-    uint64_t start = cur->mmap_next ? cur->mmap_next : 0x0000400000000000ULL;
-    start = (start + PAGE_SZ - 1) & ~(PAGE_SZ - 1);
-    for (uint64_t c = start; c >= 0x0000400000000000ULL &&
-                            c + len <= 0x00007FFFFFFFFFFFULL; c += PAGE_SZ) {
-        uint64_t free_ok = 1;
-        for (uint64_t off = 0; off < len; off += PAGE_SZ)
-            if (paging_get_phys(c + off) != 0) { free_ok = 0; break; }
-        if (free_ok) {
-            cur->mmap_next = c + len;
-            return c;
-        }
-    }
-    return 0;
+
+    uint64_t start = as->mmap_next
+                   ? as->mmap_next
+                   : USER_MMAP_BASE;
+
+    uint64_t addr = vma_find_free_range(
+        as->vma_list,
+        start,
+        len,
+        USER_MMAP_BASE,
+        USER_MMAP_MAX
+    );
+
+    if (addr)
+        as->mmap_next = addr + len;
+
+    return addr;
 }
 
 int64_t sysv_shmget(int64_t key, uint64_t size, int shmflg) {
@@ -510,6 +521,9 @@ int64_t sysv_shmget(int64_t key, uint64_t size, int shmflg) {
 
 uint64_t sysv_shmat(int shmid, uint64_t shmaddr, int shmflg) {
     if (shmid < 0 || shmid >= SYSV_MAX_OBJS) return (uint64_t)-EINVAL;
+    tcb_t *cur = sched_current();
+    if (!cur || !cur->aspace)
+        return (uint64_t)-EINVAL;
     uint64_t rf = spinlock_acquire_irqsave(&sysv_lock);
     struct sysv_shm *m = &shms[shmid];
     if (!m->in_use) { spinlock_release_irqrestore(&sysv_lock, rf); return (uint64_t)-EINVAL; }
@@ -517,43 +531,65 @@ uint64_t sysv_shmat(int shmid, uint64_t shmaddr, int shmflg) {
         spinlock_release_irqrestore(&sysv_lock, rf);
         return (uint64_t)-EACCES;
     }
-    uint64_t len = m->size;
-    uint64_t va = shm_alloc_addr(shmaddr, len, (shmflg & SYSV_SHM_RND) ? 1 : 0);
-    if (!va) { spinlock_release_irqrestore(&sysv_lock, rf); return (uint64_t)-ENOMEM; }
+        uint64_t len = m->size;
 
-    uint64_t pte_flags = PAGE_FLAG_PRESENT | PAGE_FLAG_USER |
-                         PAGE_FLAG_NO_EXEC;
-    if (!(shmflg & SYSV_SHM_RDONLY)) pte_flags |= PAGE_FLAG_WRITABLE;
-    for (int i = 0; i < m->npages; i++)
-        paging_map(va + (uint64_t)i * PAGE_SZ, m->pages[i], pte_flags);
-
-    tcb_t *cur = sched_current();
-
-    /* Register a VMA_SHARED mapping so COW fork() keeps these pages shared
-     * (paging_clone_user_space skips writable->COW for VMA_SHARED ranges)
-     * and so munmap-style teardown is coherent with the VMA list. */
-    {
-        uint32_t vflags = VMA_SHARED | VMA_READ;
-        if (!(shmflg & SYSV_SHM_RDONLY)) vflags |= VMA_WRITE;
-        uint64_t vf = spinlock_acquire_irqsave(&cur->vma_lock);
-        int vr = vma_insert(&cur->vma_list, va, va + len, vflags, NULL, 0);
-        spinlock_release_irqrestore(&cur->vma_lock, vf);
-        if (vr != 0) {
-            for (int i = 0; i < m->npages; i++) paging_unmap(va + (uint64_t)i * PAGE_SZ);
-            spinlock_release_irqrestore(&sysv_lock, rf);
-            return (uint64_t)-ENOMEM;
-        }
-    }
-
+    /*
+     * Allocate attachment metadata before entering the AS critical section.
+     * sysv_lock is already held, so the segment cannot disappear here.
+     */
     struct shm_attach *a = (struct shm_attach *)kmalloc(sizeof(*a));
     if (!a) {
-        for (int i = 0; i < m->npages; i++) paging_unmap(va + (uint64_t)i * PAGE_SZ);
-        uint64_t vf = spinlock_acquire_irqsave(&cur->vma_lock);
-        vma_remove_range(&cur->vma_list, va, va + len);
-        spinlock_release_irqrestore(&cur->vma_lock, vf);
         spinlock_release_irqrestore(&sysv_lock, rf);
         return (uint64_t)-ENOMEM;
     }
+
+    address_space_t *as = cur->aspace;
+    uint64_t vf = spinlock_acquire_irqsave(&as->vma_lock);
+
+    uint64_t va = shm_alloc_addr(
+        as,
+        shmaddr,
+        len,
+        (shmflg & SYSV_SHM_RND) ? 1 : 0
+    );
+
+    if (!va) {
+        spinlock_release_irqrestore(&as->vma_lock, vf);
+        kfree(a);
+        spinlock_release_irqrestore(&sysv_lock, rf);
+        return (uint64_t)-ENOMEM;
+    }
+
+    uint32_t vflags = VMA_SHARED | VMA_READ;
+    if (!(shmflg & SYSV_SHM_RDONLY))
+        vflags |= VMA_WRITE;
+
+    int vr = vma_insert(&as->vma_list, va, va + len,
+                        vflags, NULL, 0);
+
+    if (vr != 0) {
+        spinlock_release_irqrestore(&as->vma_lock, vf);
+        kfree(a);
+        spinlock_release_irqrestore(&sysv_lock, rf);
+        return (uint64_t)-ENOMEM;
+    }
+
+    uint64_t pte_flags = PAGE_FLAG_PRESENT |
+                         PAGE_FLAG_USER |
+                         PAGE_FLAG_NO_EXEC;
+
+    if (!(shmflg & SYSV_SHM_RDONLY))
+        pte_flags |= PAGE_FLAG_WRITABLE;
+
+    /*
+     * The reservation, VMA metadata and PTE installation are serialized
+     * against mmap/munmap and other shmat calls in the same address space.
+     */
+    for (int i = 0; i < m->npages; i++) {
+        paging_map(va + (uint64_t)i * PAGE_SZ,
+                   m->pages[i], pte_flags);
+    }
+
     memset(a, 0, sizeof(*a));
     a->shmid = shmid;
     a->va = va;
@@ -563,7 +599,10 @@ uint64_t sysv_shmat(int shmid, uint64_t shmaddr, int shmflg) {
     m->nattch++;
     m->atime = now_sec();
     m->lpid = (int32_t)cur->id;
+
+    spinlock_release_irqrestore(&as->vma_lock, vf);
     spinlock_release_irqrestore(&sysv_lock, rf);
+
     return va;
 }
 
@@ -574,7 +613,8 @@ static void shm_release_frames(struct sysv_shm *m) {
 
 int64_t sysv_shmdt(uint64_t shmaddr) {
     tcb_t *cur = sched_current();
-    if (!cur) return -EINVAL;
+    if (!cur || !cur->aspace)
+        return -EINVAL;
     uint64_t rf = spinlock_acquire_irqsave(&sysv_lock);
     struct shm_attach **pp = &cur->shm_attachments;
     while (*pp) {
@@ -583,11 +623,16 @@ int64_t sysv_shmdt(uint64_t shmaddr) {
             *pp = a->next;
             if (a->shmid >= 0 && a->shmid < SYSV_MAX_OBJS && shms[a->shmid].in_use) {
                 struct sysv_shm *m = &shms[a->shmid];
+                address_space_t *as = cur->aspace;
+
+                uint64_t vf = spinlock_acquire_irqsave(&as->vma_lock);
+
                 for (int i = 0; i < m->npages; i++)
                     paging_unmap(a->va + (uint64_t)i * PAGE_SZ);
-                uint64_t vf = spinlock_acquire_irqsave(&cur->vma_lock);
-                vma_remove_range(&cur->vma_list, a->va, a->va + m->size);
-                spinlock_release_irqrestore(&cur->vma_lock, vf);
+
+                vma_remove_range(&as->vma_list, a->va, a->va + m->size);
+
+                spinlock_release_irqrestore(&as->vma_lock, vf);
                 m->nattch--;
                 m->dtime = now_sec();
                 if (m->nattch < 0) m->nattch = 0;
@@ -917,27 +962,34 @@ static void sysvipc_shm_detach_list(tcb_t *t) {
 
     while (a) {
         struct shm_attach *next = a->next;
+
         if (a->shmid >= 0 && a->shmid < SYSV_MAX_OBJS &&
             shms[a->shmid].in_use) {
             struct sysv_shm *m = &shms[a->shmid];
+            address_space_t *as = t->aspace;
 
-            /* These mappings are eagerly installed by shmat().  The segment
-             * owns the base PMM references; detach removes PTEs but does not
-             * drop those base references directly. */
-            for (int i = 0; i < m->npages; i++)
-                paging_unmap(a->va + (uint64_t)i * PAGE_SZ);
+            if (as) {
+                uint64_t vf = spinlock_acquire_irqsave(&as->vma_lock);
 
-            uint64_t vf = spinlock_acquire_irqsave(&t->vma_lock);
-            vma_remove_range(&t->vma_list, a->va, a->va + m->size);
-            spinlock_release_irqrestore(&t->vma_lock, vf);
+                for (int i = 0; i < m->npages; i++)
+                    paging_unmap(a->va + (uint64_t)i * PAGE_SZ);
 
-            if (m->nattch > 0) m->nattch--;
+                vma_remove_range(&as->vma_list, a->va, a->va + m->size);
+
+                spinlock_release_irqrestore(&as->vma_lock, vf);
+            }
+
+            if (m->nattch > 0)
+                m->nattch--;
+
             m->dtime = now_sec();
+
             if (m->destroy_pending && m->nattch == 0) {
                 shm_release_frames(m);
                 memset(m, 0, sizeof(*m));
             }
         }
+
         kfree(a);
         a = next;
     }

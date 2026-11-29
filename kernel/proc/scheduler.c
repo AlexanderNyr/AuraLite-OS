@@ -99,22 +99,29 @@ void schedule(void) {
      * the local run queue (rq_lock), then cross-CPU work stealing. */
     tcb_t *old = local->current;
     tcb_t *next = NULL;
+    int next_claimed = 0;
     {
         uint64_t flags = spinlock_acquire_irqsave(&local->rq_lock);
         next = local->rq_head;
+
         if (next) {
             local->rq_head = next->next;
             if (!local->rq_head) local->rq_tail = NULL;
             local->rq_len--;
             next->next = NULL;
+
+            /* Keep the queue claim until the thread is safely selected. */
+            next_claimed = 1;
         }
+
         spinlock_release_irqrestore(&local->rq_lock, flags);
-        /* Dequeuing releases the queue-membership claim (tcb.on_queue). */
-        if (next) __sync_lock_release(&next->on_queue);
     }
 
     if (!next) {
         next = sched_steal_work();
+        if (next) {
+            next_claimed = 1;
+        }
     }
     if (!next) {
         next = local->idle;
@@ -144,6 +151,12 @@ void schedule(void) {
 
     local->current = next;
     if (next) next->state = THREAD_RUNNING;
+
+    /* Release the claim only after the thread is safely selected.
+    * Until this point, no other CPU may enqueue the same TCB. */
+    if (next_claimed) {
+        __sync_lock_release(&next->on_queue);
+    }
 
     if (next && next->kernel_stack) {
         uint64_t kstack_top = (uint64_t)next->kernel_stack + THREAD_STACK_SIZE;
@@ -375,8 +388,10 @@ void scheduler_self_test(void) {
     /* Each thread prints 4 messages and yields 4 times.  20 kmain yields
        gives them ample scheduling slots to complete. */
     for (int i = 0; i < 20; i++) {
-        sched_yield();
-    }
+    kprintf("[sched-test] kmain before yield %d\n", i);
+    sched_yield();
+    kprintf("[sched-test] kmain after yield %d\n", i);
+}
 
     kprintf("[sched] test complete: %d/2 threads finished\n", test_threads_done);
     if (test_threads_done >= 2) {

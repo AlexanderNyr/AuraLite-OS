@@ -43,6 +43,7 @@
 #include "kernel/mm/pmm.h"
 #include "kernel/mm/kheap.h"
 #include "kernel/mm/vma.h"
+#include "kernel/mm/aspace.h"
 #include "kernel/boot_info.h"
 #include "kernel/rng.h"
 #include "kernel/ipc/sysvipc.h"
@@ -284,8 +285,6 @@ static int utimens_resolve(uint64_t user_times, uint64_t *atime, uint64_t *mtime
 /* SELFHOST SH1: 4 MiB usable user stack (was 1 MiB); see guard.c. */
 #define USER_STACK_SIZE       0x400000ULL  /* 4 MiB usable user stack */
 #define USER_STACK_GUARD_SIZE 0x1000ULL
-#define USER_MMAP_BASE        0x0000400000000000ULL
-#define USER_MMAP_MAX         0x0000700000000000ULL
 #define USER_BRK_GUARD_GAP    (2ULL * 1024ULL * 1024ULL)
 #define USER_BRK_MAX          (USER_MMAP_BASE - USER_BRK_GUARD_GAP)
 
@@ -296,6 +295,7 @@ static int utimens_resolve(uint64_t user_times, uint64_t *atime, uint64_t *mtime
 #define MAP_PRIVATE           0x02
 #define MAP_FIXED             0x10
 #define MAP_ANONYMOUS         0x20
+#define MAP_POPULATE          0x4000
 
 static int copy_user_path(char *dst, uint64_t user_path) {
     return copy_string_from_user(dst, (const char *)(uintptr_t)user_path,
@@ -609,6 +609,12 @@ static int64_t syscall_vfs_pwrite(int fd, const void *user_buf, uint64_t len,
 }
 
 static uint64_t align_up_u64(uint64_t v, uint64_t a) {
+    if (a == 0 || (a & (a - 1)) != 0)
+        return 0;
+
+    if (v > UINT64_MAX - (a - 1))
+        return 0;
+
     return (v + a - 1) & ~(a - 1);
 }
 
@@ -630,191 +636,299 @@ static int user_range_is_free(uint64_t addr, uint64_t len) {
 static uint64_t syscall_mmap(uint64_t addr, uint64_t len, uint64_t prot,
                              uint64_t flags, uint64_t fd, uint64_t off) {
     tcb_t *cur = sched_current();
-    if (!cur || len == 0) return (uint64_t)-EINVAL;
+    if (!cur || !cur->aspace || len == 0)
+        return (uint64_t)-EINVAL;
+
+    address_space_t *as = cur->aspace;
 
     int anonymous = (flags & MAP_ANONYMOUS) ? 1 : 0;
+
     if ((prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0)
         return (uint64_t)-EINVAL;
-    if (!(flags & (MAP_SHARED | MAP_PRIVATE)))
-        return (uint64_t)-EINVAL;
 
-    if (anonymous) {
-        /* Linux ignores fd for MAP_ANONYMOUS. */
-        (void)fd;
-    } else {
-        if (fd == (uint64_t)-1 || (off & (PAGE_SIZE_BYTES - 1ULL)) ||
+    uint64_t map_type = flags & (MAP_SHARED | MAP_PRIVATE);
+    uint64_t supported_flags =
+        MAP_SHARED | MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_POPULATE;
+
+    if ((map_type != MAP_SHARED && map_type != MAP_PRIVATE) ||
+        (flags & ~supported_flags) != 0) {
+        return (uint64_t)-EINVAL;
+    }
+
+    if (!anonymous) {
+        if (fd == (uint64_t)-1 ||
+            (off & (PAGE_SIZE_BYTES - 1ULL)) ||
             off > 0x7FFFFFFFFFFFFFFFULL)
             return (uint64_t)-EINVAL;
     }
 
     len = align_up_u64(len, PAGE_SIZE_BYTES);
-    if (len == 0 || len > (USER_MMAP_MAX - USER_MMAP_BASE))
+    if (len == 0 || len > USER_MMAP_MAX - USER_MMAP_BASE)
         return (uint64_t)-EINVAL;
 
-    if (flags & MAP_FIXED) {
-        if (addr & (PAGE_SIZE_BYTES - 1ULL)) return (uint64_t)-EINVAL;
-        if (!user_mmap_range_ok(addr, len)) return (uint64_t)-ENOMEM;
+    /*
+     * Resolve the file descriptor BEFORE MAP_FIXED can destroy an old
+     * mapping.  vma_insert() retains the OFD reference on success.
+     */
+    struct ofd *file_ofd = NULL;
 
-        int fixed_shared_file = 0;
-        {
-            uint64_t vf = spinlock_acquire_irqsave(&cur->vma_lock);
-            vma_t *ov = vma_find(cur->vma_list, addr);
-            if (ov && (ov->flags & VMA_SHARED) && (ov->flags & VMA_FILE) &&
-                !(ov->flags & VMA_SHMEM) && ov->file)
-                fixed_shared_file = 1;
-            vma_remove_range(&cur->vma_list, addr, addr + len);
-            spinlock_release_irqrestore(&cur->vma_lock, vf);
-        }
-        for (uint64_t pos = 0; pos < len; pos += PAGE_SIZE_BYTES) {
-            uint64_t phys = paging_get_phys(addr + pos);
-            if (phys) {
-                paging_unmap(addr + pos);
-                if (!fixed_shared_file) pmm_free_frame(phys);
-            }
-        }
-    } else {
-        uint64_t start = cur->mmap_next ? cur->mmap_next : USER_MMAP_BASE;
-        if (addr >= USER_MMAP_BASE && addr < USER_MMAP_MAX) start = addr;
-        start = align_up_u64(start, PAGE_SIZE_BYTES);
+    if (!anonymous) {
+        if (fd >= VFS_MAX_FDS || !cur->fdtab ||
+            cur->fdtab->slots[fd] == NULL)
+            return (uint64_t)-EBADF;
 
-        addr = 0;
-        for (uint64_t candidate = start;
-             candidate >= USER_MMAP_BASE && candidate + len <= USER_MMAP_MAX;
-             candidate += len) {
-            if (user_range_is_free(candidate, len)) {
-                addr = candidate;
-                break;
-            }
-            if (candidate > USER_MMAP_MAX - len - PAGE_SIZE_BYTES) break;
-        }
-        if (addr == 0) return (uint64_t)-ENOMEM;
-        cur->mmap_next = addr + len;
+        file_ofd = cur->fdtab->slots[fd];
     }
 
     uint32_t vflags = anonymous ? VMA_ANON : VMA_FILE;
+
     if (prot & PROT_READ)  vflags |= VMA_READ;
     if (prot & PROT_WRITE) vflags |= VMA_WRITE;
     if (prot & PROT_EXEC)  vflags |= VMA_EXEC;
     if (flags & MAP_SHARED) vflags |= VMA_SHARED;
 
-    struct ofd *file_ofd = NULL;
-    if (!anonymous) {
-        if (fd >= VFS_MAX_FDS || !cur->fdtab ||
-            cur->fdtab->slots[fd] == NULL)
-            return (uint64_t)-EBADF;
-        file_ofd = cur->fdtab->slots[fd];
-    }
+    uint64_t vf = spinlock_acquire_irqsave(&as->vma_lock);
 
-    {
-        uint64_t vf = spinlock_acquire_irqsave(&cur->vma_lock);
-        int vr;
-        if (anonymous && (flags & MAP_SHARED)) {
-            int shmid = shmem_create(len);
-            if (shmid < 0) {
-                spinlock_release_irqrestore(&cur->vma_lock, vf);
-                return (uint64_t)-ENOMEM;
-            }
-
-            /* vma_insert_shmem() retains one reference for the VMA.  The
-             * initial reference returned by shmem_create() is temporary. */
-            vr = vma_insert_shmem(&cur->vma_list, addr, addr + len,
-                                  vflags, shmid);
-            (void)shmem_put(shmid);
-        } else {
-            vr = vma_insert(&cur->vma_list, addr, addr + len,
-                            vflags, file_ofd, off);
+    if (flags & MAP_FIXED) {
+        if (addr & (PAGE_SIZE_BYTES - 1ULL)) {
+            spinlock_release_irqrestore(&as->vma_lock, vf);
+            return (uint64_t)-EINVAL;
         }
-        spinlock_release_irqrestore(&cur->vma_lock, vf);
-        if (vr != 0) return (uint64_t)-ENOMEM;
+
+        if (!user_mmap_range_ok(addr, len)) {
+            spinlock_release_irqrestore(&as->vma_lock, vf);
+            return (uint64_t)-ENOMEM;
+        }
+
+        /*
+         * Remove the old reservation transactionally before touching PTEs.
+         * On failure, vma_remove_range() leaves the original VMA list intact.
+         */
+        int remove_rc =
+            vma_remove_range(&as->vma_list, addr, addr + len);
+
+        if (remove_rc != 0) {
+            spinlock_release_irqrestore(&as->vma_lock, vf);
+            return (uint64_t)(int64_t)remove_rc;
+        }
+
+        /*
+         * Keep VMA removal and page-table teardown serialized against
+         * faults and sibling mmap/munmap operations.
+         *
+         * Each installed PTE owns one PMM reference, including mappings
+         * backed by the page cache or SHMEM object.
+         */
+        for (uint64_t pos = 0; pos < len; pos += PAGE_SIZE_BYTES) {
+            uint64_t virt = addr + pos;
+            uint64_t phys = paging_get_phys(virt);
+
+            if (!phys)
+                continue;
+
+            paging_unmap(virt);
+            pmm_free_frame(phys);
+        }
+
+        /*
+         * vma_remove_range() may need allocations to preserve fragments.
+         * It has a void return contract, so verify that the requested
+         * range actually became free before inserting the replacement.
+         */
+        if (!vma_range_is_free(as->vma_list, addr, addr + len)) {
+            spinlock_release_irqrestore(&as->vma_lock, vf);
+            return (uint64_t)-ENOMEM;
+        }
+    } else {
+        uint64_t hint = as->mmap_next
+                      ? as->mmap_next
+                      : USER_MMAP_BASE;
+
+        if (addr >= USER_MMAP_BASE && addr < USER_MMAP_MAX)
+            hint = addr;
+
+        addr = vma_find_free_range(as->vma_list, hint, len,
+                                   USER_MMAP_BASE, USER_MMAP_MAX);
+
+        if (addr == 0) {
+            spinlock_release_irqrestore(&as->vma_lock, vf);
+            return (uint64_t)-ENOMEM;
+        }
     }
 
-    /* MAP_POPULATE must use the VMA fault path.  Direct pmm_alloc_frame() here
-     * used to bypass shmem/page_cache and could give MAP_SHARED mappings
-     * private pages.  Choose a synthetic fault access allowed by this VMA:
-     * read first, then write-only, then execute-only.  PROT_NONE remains a
-     * lazy inaccessible reservation; population is best effort. */
-    if (flags & 0x4000) {
+    int vr;
+
+    if (anonymous && (flags & MAP_SHARED)) {
+        int shmid = shmem_create(len);
+        if (shmid < 0) {
+            spinlock_release_irqrestore(&as->vma_lock, vf);
+            return (uint64_t)-ENOMEM;
+        }
+
+        /* The VMA takes its own reference; drop the temporary one. */
+        vr = vma_insert_shmem(&as->vma_list, addr, addr + len,
+                              vflags, shmid);
+        (void)shmem_put(shmid);
+    } else {
+        vr = vma_insert(&as->vma_list, addr, addr + len,
+                        vflags, file_ofd, off);
+    }
+
+    if (vr != 0) {
+        spinlock_release_irqrestore(&as->vma_lock, vf);
+        return (uint64_t)(int64_t)vr;
+    }
+
+    if (!(flags & MAP_FIXED))
+        as->mmap_next = addr + len;
+
+    spinlock_release_irqrestore(&as->vma_lock, vf);
+
+    /*
+     * MAP_POPULATE uses the regular VMA fault path, after dropping
+     * vma_lock.  This preserves SHMEM and page-cache backing semantics.
+     */
+    if (flags & MAP_POPULATE) {
         uint64_t fault_err = 0;
+
         if (!(prot & PROT_READ)) {
-            if (prot & PROT_WRITE) fault_err = 0x02;
-            else if (prot & PROT_EXEC) fault_err = 0x10;
-            else return addr;
+            if (prot & PROT_WRITE)
+                fault_err = 0x02;
+            else if (prot & PROT_EXEC)
+                fault_err = 0x10;
+            else
+                return addr;
         }
 
         for (uint64_t pos = 0; pos < len; pos += PAGE_SIZE_BYTES) {
-            if (paging_get_phys(addr + pos) != 0) continue;
+            if (paging_get_phys(addr + pos) != 0)
+                continue;
+
             if (handle_user_page_fault(addr + pos, fault_err) != 0)
-                break; /* MAP_POPULATE is best effort in this kernel. */
+                break;
         }
     }
 
     return addr;
 }
 
-
 static uint64_t syscall_munmap(uint64_t addr, uint64_t len) {
     tcb_t *cur = sched_current();
-    if (!cur || len == 0) return (uint64_t)-EINVAL;
-    if (addr & (PAGE_SIZE_BYTES - 1ULL)) return (uint64_t)-EINVAL;
+    if (!cur || !cur->aspace || len == 0)
+        return (uint64_t)-EINVAL;
+
+    if (addr & (PAGE_SIZE_BYTES - 1ULL))
+        return (uint64_t)-EINVAL;
+
     len = align_up_u64(len, PAGE_SIZE_BYTES);
-    if (!user_mmap_range_ok(addr, len)) return (uint64_t)-EINVAL;
+    if (!user_mmap_range_ok(addr, len))
+        return (uint64_t)-EINVAL;
 
-    /* A6: flush a shared file mapping before it goes away, and remember
-     * whether these frames belong to the page cache.  Freeing a page-cache
-     * frame here would hand a frame that other mappings (and the cache
-     * itself) still reference back to the PMM. */
+    address_space_t *as = cur->aspace;
+
     int shared_file = 0;
-    {
-        uint64_t vf = spinlock_acquire_irqsave(&cur->vma_lock);
-        vma_t *v = vma_find(cur->vma_list, addr);
-        struct ofd *shared_ofd = NULL;
-        uint64_t file_off = 0;
-        if (v && (v->flags & VMA_SHARED) && (v->flags & VMA_FILE) &&
-            !(v->flags & VMA_SHMEM) && v->file) {
-            shared_file = 1;
-            shared_ofd = v->file;
-            file_off = v->file_off + (addr - v->va_start);
-            vfs_ofd_get(shared_ofd);
-        }
-        vma_remove_range(&cur->vma_list, addr, addr + len);
-        spinlock_release_irqrestore(&cur->vma_lock, vf);
+    struct ofd *shared_ofd = NULL;
+    uint64_t file_off = 0;
 
-        if (shared_ofd) {
-            page_cache_flush_range(shared_ofd, file_off, file_off + len);
-            vfs_ofd_put(shared_ofd);
+    uint64_t vf = spinlock_acquire_irqsave(&as->vma_lock);
+
+    vma_t *v = vma_find(as->vma_list, addr);
+
+    if (v &&
+        (v->flags & VMA_SHARED) &&
+        (v->flags & VMA_FILE) &&
+        !(v->flags & VMA_SHMEM) &&
+        v->file) {
+        uint64_t delta = addr - v->va_start;
+
+        if (v->file_off > UINT64_MAX - delta ||
+            v->file_off + delta > UINT64_MAX - len) {
+            spinlock_release_irqrestore(&as->vma_lock, vf);
+            return (uint64_t)-EINVAL;
         }
+
+        shared_file = 1;
+        shared_ofd = v->file;
+        file_off = v->file_off + delta;
+        vfs_ofd_get(shared_ofd);
     }
 
-    for (uint64_t off = 0; off < len; off += PAGE_SIZE_BYTES) {
-        uint64_t virt = addr + off;
+    int remove_rc = vma_remove_range(&as->vma_list, addr, addr + len);
+    if (remove_rc != 0) {
+        spinlock_release_irqrestore(&as->vma_lock, vf);
+
+        if (shared_ofd)
+            vfs_ofd_put(shared_ofd);
+
+        return (uint64_t)(int64_t)remove_rc;
+    }
+
+    /*
+     * Keep VA reservation removal and PTE teardown in one critical
+     * section. Lock order: vma_lock -> vm_lock -> pmm.lock.
+     *
+     * Every installed leaf PTE owns one PMM reference, including pages
+     * backed by the file page cache or a SHMEM object.
+     */
+    for (uint64_t offset = 0; offset < len;
+         offset += PAGE_SIZE_BYTES) {
+        uint64_t virt = addr + offset;
         uint64_t phys = paging_get_phys(virt);
-        if (phys) {
-            paging_unmap(virt);
-            if (!shared_file) pmm_free_frame(phys);
-        }
+
+        if (!phys)
+            continue;
+
+        paging_unmap(virt);
+        pmm_free_frame(phys);
+    }
+
+    spinlock_release_irqrestore(&as->vma_lock, vf);
+
+    /* Do file I/O after releasing the address-space lock. */
+    if (shared_ofd) {
+        page_cache_flush_range(shared_ofd, file_off, file_off + len);
+        vfs_ofd_put(shared_ofd);
     }
 
     return 0;
 }
 
-static uint64_t syscall_mprotect(uint64_t addr, uint64_t len, uint64_t prot) {
+static uint64_t syscall_mprotect(uint64_t addr, uint64_t len,
+                                 uint64_t prot) {
     tcb_t *cur = sched_current();
-    if (!cur || len == 0) return (uint64_t)-EINVAL;
-    if (addr & (PAGE_SIZE_BYTES - 1ULL)) return (uint64_t)-EINVAL;
+
+    if (!cur || !cur->aspace || len == 0)
+        return (uint64_t)-EINVAL;
+
+    if (addr & (PAGE_SIZE_BYTES - 1ULL))
+        return (uint64_t)-EINVAL;
+
     len = align_up_u64(len, PAGE_SIZE_BYTES);
 
-    if ((prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0) {
+    if (len == 0 || addr > UINT64_MAX - len)
         return (uint64_t)-EINVAL;
+
+    if ((prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0)
+        return (uint64_t)-EINVAL;
+
+    address_space_t *as = cur->aspace;
+    uint64_t vf = spinlock_acquire_irqsave(&as->vma_lock);
+
+    int rc = mprotect_update_vma_range(&as->vma_list,
+                                       addr, len, prot);
+
+    if (rc != 0) {
+        spinlock_release_irqrestore(&as->vma_lock, vf);
+        return (uint64_t)(int64_t)rc;
     }
 
-    uint64_t vf = spinlock_acquire_irqsave(&cur->vma_lock);
-    if (mprotect_update_vma_range(cur->vma_list, addr, len, prot) != 0) {
-        spinlock_release_irqrestore(&cur->vma_lock, vf);
-        return (uint64_t)-ENOMEM;
-    }
-    spinlock_release_irqrestore(&cur->vma_lock, vf);
+    /*
+     * Update existing PTE permissions using the newly committed VMA list.
+     * Faults and unmaps remain serialized by vma_lock.
+     */
+    mprotect_remap_present_pages(as->vma_list, addr, len, prot);
 
-    mprotect_remap_present_pages(addr, len, prot);
+    spinlock_release_irqrestore(&as->vma_lock, vf);
     return 0;
 }
 
@@ -2333,25 +2447,42 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
         if (ms_addr & (PAGE_SIZE_BYTES - 1ULL)) return (uint64_t)-EINVAL;
         if (ms_flags & ~(1u | 2u | 4u)) return (uint64_t)-EINVAL;
         if ((ms_flags & 1u) && (ms_flags & 4u)) return (uint64_t)-EINVAL;
-        if (ms_len == 0) return 0;
+        if (ms_len == 0)
+            return 0;
+
         ms_len = align_up_u64(ms_len, PAGE_SIZE_BYTES);
-        if (!user_mmap_range_ok(ms_addr, ms_len)) return (uint64_t)-ENOMEM;
+        if (ms_len == 0)
+            return (uint64_t)-EINVAL;
+
+        if (!user_mmap_range_ok(ms_addr, ms_len))
+            return (uint64_t)-ENOMEM;
 
         tcb_t *mc = sched_current();
-        if (!mc) return (uint64_t)-EINVAL;
+        if (!mc || !mc->aspace)
+            return (uint64_t)-EINVAL;
 
-        uint64_t mf = spinlock_acquire_irqsave(&mc->vma_lock);
-        vma_t *mv = vma_find(mc->vma_list, ms_addr);
+        address_space_t *as = mc->aspace;
+
+        uint64_t mf = spinlock_acquire_irqsave(&as->vma_lock);
+        vma_t *mv = vma_find(as->vma_list, ms_addr);
         struct ofd *mo = NULL;
         uint64_t moff = 0;
         if (mv && (mv->flags & VMA_SHARED) && (mv->flags & VMA_FILE) &&
             !(mv->flags & VMA_SHMEM) && mv->file) {
+            uint64_t delta = ms_addr - mv->va_start;
+
+            if (mv->file_off > UINT64_MAX - delta ||
+                mv->file_off + delta > UINT64_MAX - ms_len) {
+                spinlock_release_irqrestore(&as->vma_lock, mf);
+                return (uint64_t)-EINVAL;
+            }
+
             mo = mv->file;
-            moff = mv->file_off + (ms_addr - mv->va_start);
+            moff = mv->file_off + delta;
             vfs_ofd_get(mo);
         }
         int unmapped = (mv == NULL);
-        spinlock_release_irqrestore(&mc->vma_lock, mf);
+        spinlock_release_irqrestore(&as->vma_lock, mf);
 
         if (unmapped) return (uint64_t)-ENOMEM;
         if (!mo) return 0;      /* private or anonymous: nothing to write */
@@ -2372,34 +2503,116 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
      * MADV_DONTNEED (4) discards anonymous pages (frees frames).
      * Unknown advice returns EINVAL (POSIX). */
     case SYS_MADVISE: {
-        uint64_t madv_addr = a1, madv_len = a2, advice = a3;
-        if (madv_addr & (PAGE_SIZE_BYTES - 1)) return (uint64_t)-EINVAL;
-        if (advice > 4) return (uint64_t)-EINVAL;
+        uint64_t madv_addr = a1;
+        uint64_t madv_len = a2;
+        uint64_t advice = a3;
+
+        if (madv_addr & (PAGE_SIZE_BYTES - 1ULL))
+            return (uint64_t)-EINVAL;
+
+        if (advice > 4)
+            return (uint64_t)-EINVAL;
+
+        if (madv_len == 0)
+            return 0;
+
         madv_len = align_up_u64(madv_len, PAGE_SIZE_BYTES);
-        if (madv_len == 0) return 0;
-        if (!user_mmap_range_ok(madv_addr, madv_len)) return (uint64_t)-EINVAL;
+        if (madv_len == 0)
+            return (uint64_t)-EINVAL;
+
+        if (!user_mmap_range_ok(madv_addr, madv_len))
+            return (uint64_t)-EINVAL;
+
+        tcb_t *mc = sched_current();
+        if (!mc || !mc->aspace)
+            return (uint64_t)-EINVAL;
+
+        address_space_t *as = mc->aspace;
+
         if (advice == 3 /* MADV_WILLNEED */) {
-            /* Eagerly fault in every page in the range. */
-            uint64_t hhdm = boot_get_hhdm_offset();
-            for (uint64_t off = 0; off < madv_len; off += PAGE_SIZE_BYTES) {
-                if (paging_get_phys(madv_addr + off) != 0) continue;
-                uint64_t phys = pmm_alloc_frame();
-                if (!phys) break;   /* best effort */
-                memset((void *)(uintptr_t)(hhdm + phys), 0, PAGE_SIZE_BYTES);
-                paging_map(madv_addr + off, phys,
-                           PAGE_FLAG_PRESENT | PAGE_FLAG_USER | PAGE_FLAG_WRITABLE);
+            /*
+             * Populate through the normal VMA fault path.
+             * This preserves file, page-cache and SHMEM backing semantics.
+             */
+            for (uint64_t off = 0; off < madv_len;
+                 off += PAGE_SIZE_BYTES) {
+                uint64_t virt = madv_addr + off;
+
+                if (paging_get_phys(virt) != 0)
+                    continue;
+
+                uint32_t vflags = 0;
+
+                uint64_t vf =
+                    spinlock_acquire_irqsave(&as->vma_lock);
+
+                vma_t *v = vma_find(as->vma_list, virt);
+                if (v)
+                    vflags = v->flags;
+
+                spinlock_release_irqrestore(&as->vma_lock, vf);
+
+                if (!v)
+                    break;
+
+                /*
+                 * Prefer read fault; for write-only mappings use a write
+                 * fault, and for execute-only mappings use an instruction
+                 * fetch fault. PROT_NONE has nothing to populate.
+                 */
+                uint64_t fault_err = 0;
+
+                if (!(vflags & VMA_READ)) {
+                    if (vflags & VMA_WRITE)
+                        fault_err = 0x02;
+                    else if (vflags & VMA_EXEC)
+                        fault_err = 0x10;
+                    else
+                        continue;
+                }
+
+                /* WILLNEED is advisory: allocation failure is best effort. */
+                if (handle_user_page_fault(virt, fault_err) != 0)
+                    break;
             }
         } else if (advice == 4 /* MADV_DONTNEED */) {
-            /* Discard anonymous pages: unmap + free frames. */
-            for (uint64_t off = 0; off < madv_len; off += PAGE_SIZE_BYTES) {
-                uint64_t phys = paging_get_phys(madv_addr + off);
-                if (phys) {
-                    paging_unmap(madv_addr + off);
-                    pmm_free_frame(phys);
+            /*
+             * Validate the complete range before changing any PTE.
+             * Holding vma_lock prevents a fault or sibling unmap from
+             * racing with this discard operation.
+             */
+            uint64_t vf =
+                spinlock_acquire_irqsave(&as->vma_lock);
+
+            for (uint64_t off = 0; off < madv_len;
+                 off += PAGE_SIZE_BYTES) {
+                if (!vma_find(as->vma_list, madv_addr + off)) {
+                    spinlock_release_irqrestore(&as->vma_lock, vf);
+                    return (uint64_t)-ENOMEM;
                 }
             }
+
+            /*
+             * Remove resident PTEs and drop their mapping references.
+             * File page-cache and SHMEM backing references remain owned
+             * by their respective backing objects.
+             */
+            for (uint64_t off = 0; off < madv_len;
+                 off += PAGE_SIZE_BYTES) {
+                uint64_t virt = madv_addr + off;
+                uint64_t phys = paging_get_phys(virt);
+
+                if (!phys)
+                    continue;
+
+                paging_unmap(virt);
+                pmm_free_frame(phys);
+            }
+
+            spinlock_release_irqrestore(&as->vma_lock, vf);
         }
-        /* MADV_NORMAL/RANDOM/SEQUENTIAL: advisory only, no action. */
+
+        /* MADV_NORMAL/RANDOM/SEQUENTIAL: advisory only. */
         return 0;
     }
 
@@ -2409,10 +2622,18 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
     case SYS_MINCORE: {
         uint64_t mc_addr = a1, mc_len = a2;
         void *user_vec = (void *)(uintptr_t)a3;
-        if (mc_addr & (PAGE_SIZE_BYTES - 1)) return (uint64_t)-EINVAL;
+
+        if (mc_addr & (PAGE_SIZE_BYTES - 1ULL))
+            return (uint64_t)-EINVAL;
+
+        if (mc_len == 0)
+            return 0;
+
         mc_len = align_up_u64(mc_len, PAGE_SIZE_BYTES);
+        if (mc_len == 0)
+            return (uint64_t)-EINVAL;
+
         uint64_t npages = mc_len / PAGE_SIZE_BYTES;
-        if (npages == 0) return 0;
         if (!validate_user_range(user_vec, npages, 1)) return (uint64_t)-EFAULT;
         if (!user_mmap_range_ok(mc_addr, mc_len)) return (uint64_t)-ENOMEM;
         /* Build the vector in a kernel buffer then copy out. */

@@ -1,63 +1,66 @@
-/* aspace.h — refcounted user address spaces (RESIDUE3 C2).
+/* aspace.h — reference-counted user address-space object.
  *
- * The kernel already keeps a per-thread `pml4_phys`; what it did NOT keep is
- * how many threads point at one PML4.  Two mechanisms in the tree create
- * sharing and both were unaccounted for:
- *
- *   - clone(CLONE_VM) (kernel/proc/clone.c) copies the parent's pml4_phys
- *     into the child, so one address space has N threads;
- *   - execve (kernel/proc/process.c) replaces the caller's address space and
- *     used to free the OLD one immediately, pulling it out from under any
- *     CLONE_VM sibling still running on it.
- *
- * The reap side had the mirror-image defect: thread_reap_zombies() skipped
- * `is_pthread` zombies entirely, so a thread-group address space was freed
- * exactly when the LAST thread's TCB happened to be the non-pthread one —
- * which is the common case, not a guarantee.
- *
- * This module is the missing counter: a small, lock-light table keyed by the
- * physical PML4 root.  It owns no page tables and calls no paging code, so the
- * host unit test (tests/unit/test_aspace.c) compiles this file UNMODIFIED and
- * drives the real transition logic.
- *
- * Semantics:
- *   aspace_get(pml4)  — record one more owner; returns the new count
- *                       (0 when pml4 is 0 / the kernel space — untracked,
- *                       and the caller must keep the old behaviour);
- *   aspace_put(pml4)  — drop one owner; returns 1 only when THIS call removed
- *                       the last one, i.e. the caller may now free the page
- *                       tables.  Returns 0 otherwise (still shared, or the
- *                       space was never tracked).
- *
- * A space is registered by its FIRST aspace_get() after the pml4 is created.
- * A put on an unregistered pml4 returns 1 (it frees, exactly as before) so
- * that an unmigrated call site cannot leak a whole address space.
+ * The object is the sole owner of its PML4 root and address-space-wide
+ * metadata.  TCB::pml4_phys remains a temporary, non-owning scheduler mirror
+ * until the G1b.3 scheduler/paging migration is complete.
  */
 #ifndef AURALITE_MM_ASPACE_H
 #define AURALITE_MM_ASPACE_H
 
 #include <stdint.h>
+#include "kernel/lib/spinlock.h"
 
-/* Open addressing, 8-probe window: the live population is one entry per
- * process, and a probe miss only costs accounting precision (the fallback
- * below frees on the first put, which is the pre-C2 behaviour). */
-#define ASPACE_SLOTS 512
+struct vma;
+struct shm_attach;
 
-uint64_t aspace_get(uint64_t pml4_phys);
-int      aspace_put(uint64_t pml4_phys);
+typedef struct address_space {
+    uint64_t pml4_phys;              /* physical PML4 root; never zero */
+    uint32_t refs;                   /* TCB / transient owners */
 
-/* Diagnostics (receipts): current owner count of a space, how many spaces are
- * shared by more than one thread, how many puts fell off the table, and how
- * many free decisions this module has authorised. */
-int      aspace_refs(uint64_t pml4_phys);
+    /* Address-space-wide metadata.  All VMA-list edits and VA reservations
+     * must be serialized by vma_lock. */
+    spinlock_t vma_lock;
+    struct vma *vma_list;
+    uint64_t mmap_next;
+
+    /* SysV SHM attachments move here in G1b.5; currently must remain NULL. */
+    struct shm_attach *shm_attachments;
+} address_space_t;
+
+/* Low-level initializer for fresh caller-owned storage (also used by host
+ * unit tests).  pml4_phys must be nonzero and page-aligned.  The initialized
+ * object starts with one reference; caller retains responsibility for storage. */
+int address_space_init(address_space_t *as, uint64_t pml4_phys);
+
+/* Runtime constructor/destructor.  The constructor allocates the object and
+ * transfers its initial reference to the first TCB.  Every TCB sharing this
+ * address space takes one additional reference.  The last release destroys
+ * user page tables, VMA backing references, and object storage.  Returns the
+ * number of page-table/data frames reclaimed; refs_after is optional. */
+address_space_t *address_space_create(uint64_t pml4_phys);
+uint64_t address_space_release(address_space_t *as, uint32_t *refs_after);
+
+/* Acquire a reference.  Returns 0 on success, -1 for NULL, dead, or saturated
+ * objects.  The caller must already hold a reference while acquiring another. */
+int address_space_get(address_space_t *as);
+
+/* Low-level reference drop for unit tests.  Runtime owners must use
+ * address_space_release(), which also destroys the object on the final put. */
+int address_space_put(address_space_t *as);
+
+/* Atomically drop a reference and snapshot the resulting count.  This avoids
+ * a racy second read when another CPU may perform the final release. */
+int address_space_put_snapshot(address_space_t *as, uint32_t *refs_after);
+
+/* Diagnostic snapshot.  Returns zero for NULL. */
+uint32_t address_space_refs(const address_space_t *as);
+
+/* Object-based diagnostics retained for the boot accounting line/tests. */
 uint64_t aspace_shared_spaces(void);
-uint64_t aspace_untracked_puts(void);
+uint64_t aspace_untracked_puts(void); /* always zero: no PML4-keyed ref table */
 uint64_t aspace_last_puts(void);
-/* Puts refused because the root was already released (a double release). */
 uint64_t aspace_double_puts(void);
 uint64_t aspace_live_spaces(void);
-
-/* Test hook: wipe the table (host tests and the pre-boot init only). */
-void     aspace_reset(void);
+void     aspace_reset(void);          /* test helper; requires no live objects */
 
 #endif /* AURALITE_MM_ASPACE_H */

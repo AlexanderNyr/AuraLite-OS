@@ -19,6 +19,7 @@
 #include "kernel/lib/kprintf.h"
 #include "kernel/fs/buffer_cache.h"   /* RESIDUE2 T3: bc_tick() 1 Hz drain */
 #include "kernel/time.h"              /* RESIDUE2 T1: itimer_account_cpu() */
+#include "kernel/lib/atomic_compat.h"
 
 #define TIMER_TAG "[timer] "
 
@@ -179,14 +180,21 @@ void timer_sleep_ms(uint64_t ms) {
                     if (rflags & 0x200ULL) __asm__ volatile ("sti" ::: "memory");
                     break;
                 }
-                cur->sleep_deadline = target;
-                cur->state = THREAD_BLOCKED;
+                /*
+                * Publish BLOCKED before the deadline.
+                *
+                * signal_tick() executes on the BSP and can race this thread when it
+                * runs on an AP. Publishing the deadline first allows the BSP to consume
+                * it while the thread is still RUNNING, leaving it blocked forever.
+                */
+                __atomic_store_n(&cur->state, THREAD_BLOCKED, __ATOMIC_RELEASE);
+                __atomic_store_n(&cur->sleep_deadline, target, __ATOMIC_RELEASE);
                 schedule();
                 if (rflags & 0x200ULL) {
                     __asm__ volatile ("sti" ::: "memory");
                 }
             }
-            cur->sleep_deadline = 0;
+            __atomic_store_n(&cur->sleep_deadline, 0, __ATOMIC_RELEASE);
             return;
         }
     }

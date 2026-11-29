@@ -76,8 +76,6 @@ tcb_t *sched_steal_work(void) {
             if (!victim->rq_head) victim->rq_tail = NULL;
             victim->rq_len--;
             stolen->next = NULL;
-            /* Dequeuing releases the queue-membership claim (tcb.on_queue). */
-            __sync_lock_release(&stolen->on_queue);
             me->steal_count++;
         }
         spinlock_release_irqrestore(&victim->rq_lock, flags);
