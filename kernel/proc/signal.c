@@ -197,11 +197,12 @@ int signal_send_group(int64_t pgid, int signo) {
     int n = thread_get_all(list, 64);
     int delivered = 0;
     for (int i = 0; i < n; i++) {
-        if (list[i]->pml4_phys == 0) continue;        /* skip kernel threads */
+        if (!thread_has_aspace(list[i])) continue;        /* skip kernel threads */
         if (list[i]->pgid != pgid) continue;
         if (signo != 0) signal_send(list[i], signo);
         delivered = 1;
     }
+    thread_put_all(list, n);
     return delivered ? 0 : -ESRCH;
 }
 
@@ -211,6 +212,7 @@ int signal_kill(int64_t pid, int signo) {
         tcb_t *t = thread_get_by_pid((uint64_t)pid);
         if (!t) return -ESRCH;
         if (signo != 0) signal_send(t, signo);   /* signo==0: existence check */
+        thread_put_ref(t);
         return 0;
     }
     if (pid == 0) {
@@ -229,10 +231,11 @@ int signal_kill(int64_t pid, int signo) {
     int delivered = 0;
     for (int i = 0; i < n; i++) {
         if (list[i] == self || list[i]->id == 1) continue;
-        if (list[i]->pml4_phys == 0) continue;
+        if (!thread_has_aspace(list[i])) continue;
         if (signo != 0) signal_send(list[i], signo);
         delivered = 1;
     }
+    thread_put_all(list, n);
     return delivered ? 0 : -ESRCH;
 }
 
@@ -254,14 +257,25 @@ int64_t do_setpgid(int64_t pid, int64_t pgid) {
     tcb_t *self = sched_current();
     if (!self) return -EINVAL;
     if (pgid < 0) return -EINVAL;
-    tcb_t *t = (pid == 0) ? self : thread_get_by_pid((uint64_t)pid);
+    int pinned = (pid != 0);
+    tcb_t *t = pinned ? thread_get_by_pid((uint64_t)pid) : self;
     if (!t) return -ESRCH;
+    int64_t result = 0;
     /* P6a: may only setpgid on self or a direct child. */
-    if (t != self && t->parent != self) return -EPERM;
+    if (t != self && !proc_is_child(self, t)) {
+        result = -EPERM;
+        goto out;
+    }
     /* May only change a process in the caller's own session. */
-    if (t->sid != self->sid) return -EPERM;
+    if (t->sid != self->sid) {
+        result = -EPERM;
+        goto out;
+    }
     /* A session leader cannot change its process group. */
-    if (t->is_session_leader) return -EPERM;
+    if (t->is_session_leader) {
+        result = -EPERM;
+        goto out;
+    }
     int64_t new_pgid = (pgid == 0) ? (int64_t)t->id : pgid;
     /* If pgid != target pid, the target pgid must exist in the same session. */
     if (new_pgid != (int64_t)t->id) {
@@ -274,26 +288,38 @@ int64_t do_setpgid(int64_t pid, int64_t pgid) {
                 break;
             }
         }
-        if (!found) return -EPERM;
+        thread_put_all(list, n);
+        if (!found) {
+            result = -EPERM;
+            goto out;
+        }
     }
     t->pgid = new_pgid;
-    return 0;
+out:
+    if (pinned) thread_put_ref(t);
+    return result;
 }
 
 int64_t do_getpgid(int64_t pid) {
     tcb_t *self = sched_current();
     if (!self) return -EINVAL;
-    tcb_t *t = (pid == 0) ? self : thread_get_by_pid((uint64_t)pid);
+    int pinned = (pid != 0);
+    tcb_t *t = pinned ? thread_get_by_pid((uint64_t)pid) : self;
     if (!t) return -ESRCH;
-    return t->pgid;
+    int64_t pgid = t->pgid;
+    if (pinned) thread_put_ref(t);
+    return pgid;
 }
 
 int64_t do_getsid(int64_t pid) {
     tcb_t *self = sched_current();
     if (!self) return -EINVAL;
-    tcb_t *t = (pid == 0) ? self : thread_get_by_pid((uint64_t)pid);
+    int pinned = (pid != 0);
+    tcb_t *t = pinned ? thread_get_by_pid((uint64_t)pid) : self;
     if (!t) return -ESRCH;
-    return t->sid;
+    int64_t sid = t->sid;
+    if (pinned) thread_put_ref(t);
+    return sid;
 }
 
 int signal_pending_current(void) {
@@ -341,6 +367,7 @@ void signal_tick(uint64_t now) {
             }
         }
     }
+    thread_put_all(list, n);
 
     /* P8: ITIMER_REAL */
     extern void itimer_tick_real(uint64_t current_ticks);
@@ -440,8 +467,13 @@ static void stop_current_thread(int signo) {
     t->stop_signal   = signo;
     t->stop_notified = 0;
     t->state = THREAD_STOPPED;
-    if (t->parent) {
-        signal_send(t->parent, SIGCHLD);   /* SA_NOCLDSTOP is not modelled */
+    uint64_t parent_pid = proc_parent_pid(t);
+    if (parent_pid) {
+        tcb_t *parent = thread_get_by_pid(parent_pid);
+        if (parent) {
+            signal_send(parent, SIGCHLD); /* SA_NOCLDSTOP is not modelled */
+            thread_put_ref(parent);
+        }
     }
     schedule();
 }

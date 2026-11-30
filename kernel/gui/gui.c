@@ -45,6 +45,7 @@
 #include "kernel/proc/scheduler.h"
 #include "kernel/proc/wait_queue.h"
 #include "kernel/proc/thread.h"
+#include "kernel/mm/aspace.h"
 #include "kernel/proc/process.h"
 #include "drivers/framebuffer/graphics.h"
 #include "drivers/framebuffer/fb.h"
@@ -1103,7 +1104,7 @@ int gui_create_window(int32_t x, int32_t y, uint32_t w, uint32_t h,
     win->flags = flags;
     win->snap = GUI_SNAP_NONE;
     win->parent = -1;               /* CW-1: top-level until reparented */
-    win->owner_pid = (owner && owner->pml4_phys) ? (int)owner->id : 0;
+    win->owner_pid = (owner && owner->aspace) ? (int)owner->id : 0;
     win->in_use = 1;
     spinlock_release_irqrestore(&gui_evt_lock, evt_flags);
     win->visible = 0;

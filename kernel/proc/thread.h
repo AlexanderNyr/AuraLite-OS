@@ -15,9 +15,9 @@
  * The TCB's first field MUST be `rsp` (offset 0) so that context_switch
  * (context.asm) can save/load it with a single [rdi]/[rsi] access.
  *
- * G1b: user threads own one reference to address_space.  pml4_phys is a
- * temporary, non-owning mirror used by the pre-G1b.3 scheduler/procfs paths;
- * kernel threads keep it zero.
+ * G1b: user threads own one reference to address_space.  The scheduler uses
+ * aspace as the sole source of the user PML4.  Kernel threads keep aspace NULL.
+ * aspace_lock serializes pointer replacement with transient reference grabs.
  */
 
 #define THREAD_NAME_MAX    64
@@ -67,7 +67,6 @@ typedef struct tcb {
     void     *arg;               /* argument passed to entry                 */
     struct tcb *next;            /* run-queue linkage (singly-linked)        */
     /* ---- Process fields (per-process address spaces) ---- */
-    uint64_t  pml4_phys;         /* non-owning mirror of aspace->pml4_phys; G1b.3 removes */
     struct address_space *aspace; /* sole owning reference; NULL for kernel threads */
     int       exit_code;         /* exit status for wait4                    */
     struct tcb *parent;          /* parent process (NULL for kernel threads) */
@@ -327,6 +326,15 @@ typedef struct tcb {
         uint8_t     bytes[512];
         long double align16;   /* natural align 16; never accessed */
     } fpu_area;
+
+    /* Temporary references held by thread_get_by_pid()/thread_get_all().
+     * Protected for acquisition by thread_registry_lock; released atomically
+     * by thread_put_ref().  Appended after the FPU image so all assembly-used
+     * TCB offsets remain unchanged. */
+    volatile uint32_t lookup_refs;
+    uint8_t lookup_blocked;   /* reaper has closed the registry to new pins */
+    uint64_t parent_pid;      /* stable PPID snapshot; never dereference parent */
+    spinlock_t aspace_lock;   /* protects aspace pointer + transient ref acquisition */
 } tcb_t;
 
 /* Allocate/free a guarded kernel stack for an already-zeroed TCB. */
@@ -358,7 +366,7 @@ uint64_t thread_zombies_reaped_total(void);
 tcb_t *kthread_create(void (*fn)(void *), void *arg, const char *name);
 
 /* FIX_R3: two-step thread creation for callers that must initialise TCB
- * fields (aspace/pml4_phys mirror, fork_user_*, tls_base, user_gs_base,
+ * fields (aspace, fork_user_*, tls_base, user_gs_base,
  * fd tables, credentials) before the thread may be scheduled anywhere on SMP.
  * kthread_create_unstarted()
  * returns a fully-formed but UNPUBLISHED TCB; kthread_start() enqueues it.
@@ -428,6 +436,9 @@ int64_t do_waitid(int idtype, int64_t id, siginfo_t *info, int options);
  * children_lock themselves; safe from any cpu. */
 void proc_children_link(tcb_t *parent, tcb_t *child);
 void proc_children_unlink(tcb_t *parent, tcb_t *child);
+void proc_set_parent_pid(tcb_t *child, uint64_t parent_pid);
+int proc_is_child(tcb_t *parent, tcb_t *child);
+uint64_t proc_parent_pid(tcb_t *child);
 
 /* Free THREAD_DEAD TCBs/stacks that have already switched off their own stack.
  * Safe to call from normal kernel-thread context; it never frees current. */
@@ -435,12 +446,30 @@ void thread_reap_zombies(void);
 
 /* Register a TCB in the global all_threads array (called on creation/init). */
 void thread_register_tcb(tcb_t *tcb);
-/* Deregister a TCB from the global all_threads array (called on free). */
+/* Remove a TCB from lookup and wait for all previously returned references. */
 void thread_deregister_tcb(tcb_t *tcb);
-/* Get a TCB by its PID. Returns NULL if not found. */
+/*
+ * Registry lookups return pinned TCBs.  Every successful
+ * thread_get_by_pid(), and every element returned by thread_get_all(), must
+ * be released with thread_put_ref() / thread_put_all() after the final
+ * dereference.  The reaper removes a TCB from lookup before waiting for these
+ * references and freeing it.
+ */
 tcb_t *thread_get_by_pid(uint64_t pid);
-/* Get all registered TCBs. Returns count. */
+/* Get all registered TCBs, pinning each returned entry. Returns count. */
 int thread_get_all(tcb_t *out_list[], int max);
+void thread_put_ref(tcb_t *tcb);
+void thread_put_all(tcb_t *list[], int count);
+
+/* Address-space pointer accessors.  thread_aspace_acquire() returns a
+ * transient address_space reference which the caller must release with
+ * address_space_release().  thread_aspace_replace() transfers the caller's
+ * existing reference for new_aspace into the TCB and returns the previous
+ * TCB-owned reference (if any) to the caller. */
+struct address_space *thread_aspace_acquire(tcb_t *tcb);
+struct address_space *thread_aspace_replace(tcb_t *tcb,
+                                             struct address_space *new_aspace);
+int thread_has_aspace(tcb_t *tcb);
 
 /* Accessors (W32A-14): route every kernel touch of a task's break through
  * the shared cell when one exists.  Single-threaded tasks (the common case,

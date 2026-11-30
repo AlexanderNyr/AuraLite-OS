@@ -287,8 +287,17 @@ uint64_t elf_load_at(const void *image, uint64_t size, uint64_t bias,
     }
 
     tcb_t *owner = sched_current();
-    if (!owner || !owner->aspace) {
-        kprintf(ELF_TAG "no owning address space\n");
+
+    if (!owner) {
+        kprintf(ELF_TAG "sched_current returned NULL\n");
+        return 0;
+    }
+
+    if (!owner->aspace) {
+        kprintf(ELF_TAG "current TCB has no aspace: "
+                "tid=%llu name='%s' state=%d\n",
+                (unsigned long long)owner->id,
+                owner->name, owner->state);
         return 0;
     }
 

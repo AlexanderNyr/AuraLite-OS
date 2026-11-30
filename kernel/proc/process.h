@@ -6,8 +6,9 @@
 /*
  * Per-process address space management: fork, execve, wait4.
  *
- * Each user process owns one address_space reference.  The TCB's pml4_phys
- * is a temporary, non-owning mirror consumed by the pre-G1b.3 scheduler.
+ * Each user process owns one address_space reference.  The scheduler and
+ * runtime diagnostics read the PML4 root from that object; the TCB stores no
+ * duplicate PML4 field.
  */
 
 /* fork(): clone the current process's address space + TCB.

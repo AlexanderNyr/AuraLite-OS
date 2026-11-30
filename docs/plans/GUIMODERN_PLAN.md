@@ -1,6 +1,6 @@
 # GUIMODERN_PLAN.md
 
-**Status (2026-11-29): G0 audit is established. G1a is integrated; the x86_64 kernel build and targeted G1a tests pass. G1b.1 and G1b.2 implementation changes are integrated, and the dedicated host test target `./build/test_aspace` builds and runs successfully with 9/9 tests passing. This validates the scoped address-space reference-accounting and address-space-owned VMA metadata contracts covered by that test. It does not claim SMP correctness, full kernel lifecycle coverage or QEMU process-lifecycle verification. The broader test suite currently encounters an unrelated FS-stage failure during parallel filesystem development. Do not mark that failure as a G1a or G1b regression without evidence.**
+**Status (2026-11-30): G0 audit is established. G1a is integrated; the x86_64 kernel build and targeted G1a tests pass. G1b.1, G1b.2 and G1b.3 are integrated. The expanded dedicated host test `./build/test_aspace` passes all 10 test groups, including reference-accounting, VMA metadata ownership and pthread contention tests. The full x86_64 kernel build and test suite pass after the final G1b.3 integration and assembly-offset cleanup. QEMU process-lifecycle and SMP stress validation remain outstanding. G1b.4–G1b.6 remain pending.
 
 This plan tracks the migration of AuraLite-OS GUI ownership from kernel space to userspace. It is intentionally incremental: preserve working rendering code and public client APIs where possible, move ownership boundaries first, and remove `kernel/gui/` only after the userspace replacement is demonstrably complete.
 
@@ -44,7 +44,7 @@ Kernel (mechanisms only)
 - SysV SHM (`kernel/ipc/sysvipc.c`) and anonymous shared memory (`kernel/mm/shmem.c`) are separate systems. Do not turn SysV IPC into a GUI-specific API.
 - Before G1b.1/G1b.2, VMA-list ownership and synchronization were TCB-local, which made CLONE_VM sharing unsafe.
 - The G1b.1/G1b.2 changes move the VMA-list head, VMA lock and mmap allocator state (`mmap_next`) into `address_space_t`. The TCB no longer owns its own VMA list or mmap allocator fields. The dedicated host test verifies the shared-object metadata model and independent metadata between address spaces; source-wide call-site and runtime/SMP verification remain separate checks.
-- `TCB::pml4_phys` remains a temporary non-owning scheduler mirror until G1b.3; address-space ownership is intended to reside in `address_space_t`.
+- G1b.3 removes the temporary non-owning `TCB::pml4_phys` mirror. In the implementation patch, `address_space_t` is the only owner/source of the user PML4; the final build, runtime and SMP exit gates remain pending.
 - Fork snapshot consistency across page tables, VMA metadata and SHM remains a separate G1b.4 requirement; moving VMA metadata does not by itself establish an atomic fork snapshot.
 - SysV SHM attachment bookkeeping remains TCB-owned and is scheduled for G1b.5.
 - GUI migration must remain portable at the ABI/protocol level across x86_64, RV64 and AArch64. Architecture-specific mapping and device operations stay behind kernel interfaces.
@@ -102,9 +102,9 @@ Verification:
 
 #### G1b — Address-space metadata ownership and VM correctness
 
-**Status (2026-11-29): G1b.1 and G1b.2 implementation is integrated and the dedicated host test target `./build/test_aspace` passes 9/9 tests. The current tests cover object reference accounting/diagnostics and the address-space ownership and aliasing model for VMA metadata, lock and mmap cursor. They do not establish SMP correctness, exercise the complete kernel VMA/mmap call paths, or replace the remaining G1b lifecycle and QEMU verification. G1b.3–G1b.6 have not been implemented and remain pending.**
+**Status (2026-11-30): G1b.1, G1b.2 and G1b.3 are integrated. The expanded `./build/test_aspace` passes all 10 test groups. The full x86_64 kernel build and test suite pass after the final G1b.3 integration and assembly-offset cleanup. QEMU process-lifecycle and SMP stress validation remain outstanding. G1b.4–G1b.6 remain separate, pending implementation stages.
 
-G1b is divided into six independently auditable implementation stages. The G1b.1/G1b.2 host tests validate the scoped object and metadata contracts; they are not proof that all address-space lifecycle and SMP invariants are already satisfied. In particular, `TCB::pml4_phys` remains as a temporary non-owning mirror, fork snapshot atomicity is deferred to G1b.4, and SysV SHM attachment ownership is deferred to G1b.5.
+G1b is divided into six independently auditable implementation stages. The G1b.1/G1b.2 host tests validate the scoped object and metadata contracts; they are not proof that all address-space lifecycle and SMP invariants are already satisfied. The G1b.3 implementation patch removes the temporary TCB PML4 mirror, while fork snapshot atomicity remains deferred to G1b.4 and SysV SHM attachment ownership remains deferred to G1b.5.
 
 ##### G1b.1 — Address-space object, refcount and lifecycle
 
@@ -116,7 +116,7 @@ Changes applied:
 - Give each owning TCB an address-space reference; threads sharing an address space acquire their own reference to the same object.
 - Route address-space creation, sharing and release through the address-space lifecycle API in the touched fork, execve, spawn/shell, thread-exit and reaper paths.
 - Make final address-space release the owner of page-table teardown, VMA cleanup and address-space object destruction.
-- Keep `TCB::pml4_phys` temporarily as a non-owning compatibility mirror for scheduler/legacy consumers until G1b.3.
+- At the G1b.1/G1b.2 integration point, `TCB::pml4_phys` remained as a temporary non-owning compatibility mirror; the G1b.3 implementation patch removes it.
 
 Passed targeted host-test coverage:
 - Initialize a valid caller-owned address-space object and verify its initial reference and metadata state.
@@ -163,19 +163,41 @@ Remaining verification:
 
 ##### G1b.3 — Migrate scheduler, paging, ELF and syscall consumers
 
-**Status: pending.**
+**Status: integrated; QEMU lifecycle and SMP stress validation remain outstanding.**
 
-Deliverables:
-- Make the scheduler obtain the active PML4 from `address_space_t`.
-- Remove the temporary non-owning `TCB::pml4_phys` mirror.
-- Convert remaining paging and process consumers to the address-space interface.
-- Remove obsolete compatibility paths that access the PML4 independently.
-- Keep ELF loading, page faults and syscalls consistently address-space-based.
+Changes applied:
+- Migrated scheduler address-space switching to use `TCB::aspace->pml4_phys` as the authoritative source of the active user page-table root.
+- Migrated remaining kernel consumers from the temporary `TCB::pml4_phys` mirror to `address_space_t` and removed the TCB mirror field.
+- Added temporary TCB references for registry lookups and enumeration, with explicit release APIs, so callers cannot use a TCB after it has been reclaimed.
+- Updated zombie reaping to remove TCBs from registry visibility and defer destruction while outstanding lookup references remain.
+- Ensured new TCBs become visible to registry readers only after their initialization is complete.
+- Added `thread_aspace_acquire()` and `thread_aspace_replace()` to protect address-space acquisition and replacement during concurrent access and lifecycle transitions.
+- Updated procfs address-space inspection to retain the address-space object while reading its PML4 and walking page-table diagnostics.
+- Made the global address-space reference lock IRQ-safe in freestanding kernel builds while retaining the hosted implementation for unit tests.
+- Removed the obsolete `TCB_PML4` assembly-offset export after removing the TCB mirror.
+
+Passed verification:
+- Expanded `test_aspace.c`: all 10 test groups pass, including reference state transitions, invalid and saturated references, VMA metadata ownership, deterministic stress and pthread contention.
+- Host tests report no remaining live address-space objects after completion.
+- Targeted GCC and Clang syntax checks passed during integration.
+- Full x86_64 kernel build passed after the final assembly-offset cleanup.
+- The complete `make test-unit` run passed after the final integration.
+- The user confirmed successful build and test execution after applying the final changes.
+
+Remaining verification:
+- Run QEMU process-lifecycle tests covering `/proc` enumeration and status reads during thread exit/reaping, as well as fork, `CLONE_VM`, spawn, exec and exit.
+- Boot with at least two CPUs and stress concurrent thread creation, registry lookup, reaping and address-space reference transitions.
+- Inspect for TCB lookup-pin leaks, address-space reference leaks and invalid access during teardown.
+- Verify that all user address-space switches use the `address_space_t` ownership model under runtime load.
 
 Exit gate:
 - No runtime subsystem depends on TCB-owned PML4 state.
-- All user address-space switches use the same ownership model.
-- x86_64 build and runtime process tests pass.
+- No stale `TCB_PML4` assembly-offset consumer remains.
+- Full x86_64 build and host unit tests pass.
+- QEMU process-lifecycle tests pass.
+- SMP validation passes without TCB lifetime, address-space reference or teardown failures.
+
+G1b.3 does not include the coherent PTE/VMA/SHM fork snapshot, SysV SHM attachment ownership migration or complete exec/reaper edge-case closure. Those remain assigned to G1b.4, G1b.5 and G1b.6 respectively.
 
 ##### G1b.4 — Consistent fork snapshot: PTE, VMA and SHM
 
@@ -240,7 +262,7 @@ Required final checks:
 - SHM fork, detach and IPC_RMID tests.
 - Exec and zombie-reaper lifecycle tests.
 - SMP testing, including concurrent VMA operations and address-space teardown/TLB invalidation.
-- No unresolved old TCB-owned VMA metadata or PML4 ownership paths; the temporary `TCB::pml4_phys` mirror must be removed by G1b.3.
+- No unresolved old TCB-owned VMA metadata or PML4 ownership paths; the G1b.3 implementation patch removes the temporary TCB mirror, with source-wide and runtime validation still required.
 - The unrelated FS-stage test failure must remain tracked separately and must not be used as evidence for or against G1b without a demonstrated dependency.
 
 #### G1c — Kernel-managed shared surface object

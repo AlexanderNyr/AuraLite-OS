@@ -1737,12 +1737,10 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
         return cur ? cur->id : 0;
     }
     case SYS_GETPPID: {
-        /* RESIDUE2 T1: POSIX getppid (the parent/child table made this a
-         * field read; NULL parent = orphan/init-child reports 1's id once
-         * adopted, 0 before init exists). */
+        /* PPID is a scalar snapshot maintained under children_lock.  Never
+         * dereference TCB::parent here: CLONE_THREAD creators may exit first. */
         tcb_t *cur = sched_current();
-        if (!cur || !cur->parent) return 0;
-        return cur->parent->id ? cur->parent->id : 1;
+        return cur ? proc_parent_pid(cur) : 0;
     }
     case SYS_FORK:
         return do_fork();

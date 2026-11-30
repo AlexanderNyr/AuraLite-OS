@@ -36,6 +36,10 @@
  */
 void pit_init(uint32_t frequency);
 
+/* Start the process-context worker used by the BSP's one-second cache
+ * writeback tick.  Call after sched_init() and after block devices register. */
+int pit_start_writeback_worker(void);
+
 /* Global monotonic tick count since pit_init(). */
 uint64_t timer_get_ticks(void);
 

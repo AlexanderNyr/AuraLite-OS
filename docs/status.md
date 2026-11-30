@@ -65,7 +65,7 @@ tied to the tree.
 | Physical memory manager | ✅ | Bitmap over 4 KiB frames from the `boot_info_t` memmap (BIOS E820 / UEFI memory map). |
 | Virtual memory manager | ✅ | Adopts and extends the bootloader's page tables through HHDM. |
 | Kernel heap | ✅ | First-fit allocator with coalescing. |
-| Per-process PML4 | 🧪 | Implemented for spawned user processes. `TCB::pml4_phys` remains a temporary non-owning scheduler mirror; its removal belongs to G1b.3. |
+| Per-process PML4 | 🧪 | `address_space_t` owns the user PML4 root. The G1b.3 implementation patch removes the duplicate TCB mirror and pins address-space snapshots for registry readers; final full-build, QEMU lifecycle and SMP validation are pending. |
 | Address-space object + VMA metadata (G1b.1–G1b.2) | ✅ | `address_space_t` owns the PML4 root and its reference count. VMA metadata (`vma_list`, `vma_lock`, `mmap_next`) is owned by the address-space object. Threads sharing an address space share this metadata; independent address spaces retain separate metadata. Host test `./build/test_aspace` passes 9/9 cases. Fork snapshot consistency, SysV SHM attachment ownership, and remaining exec/reaper lifecycle work are deferred to G1b.4–G1b.6. |
 | Copy-on-write | ✅ | `fork` via `paging_clone_user_space()` performs mark-and-share COW: page-table pages are copied, writable user frames are shared (write-protected in both parent and child) via `PAGE_FLAG_COW`; first write triggers `paging_handle_cow_fault()` to copy. PMM refcount (reference counting for shared frames) is implemented in `pmm.c`. |
 | User pointer validation | 🧪 | `validate_user_range`, `copy_from_user`, `copy_to_user` use a #PF fixup path so TOCTOU/unmap during copy returns an error instead of panicking. |
@@ -396,7 +396,7 @@ recurs: guest-time TD waits).
 
 ## Highest-priority gaps
 
-1. Complete G1b.3–G1b.6: migrate scheduler/paging/ELF/syscall consumers from the temporary `TCB::pml4_phys` mirror; make fork snapshots coherent across PTE/VMA/SHM; move SysV SHM attachment bookkeeping into `address_space_t`; and close exec/reaper lifecycle edge cases. G1b.1–G1b.2 are implemented and `./build/test_aspace` passes 9/9. SMP/TLB-shootdown hardening remains a separate validation requirement.
+1. Validate and integrate the G1b.3 implementation patch: the TCB PML4 mirror is removed in the patch, but the full build, QEMU lifecycle and SMP exit gates remain pending. Then complete G1b.4 coherent fork snapshots across PTE/VMA/SHM, G1b.5 address-space-owned SysV SHM attachments, and G1b.6 exec/reaper VM edge cases. G1b.1–G1b.2 are implemented and `./build/test_aspace` passes 9/9. SMP/TLB-shootdown hardening remains a separate validation requirement.
 2. Audit remaining kernel-internal callers and expand fault-recovering uaccess tests.
 3. USB: U0–U7 and U9 are done and the fabricated data is gone (see [`docs/usb.md`](usb.md)). What remains is U8 — locking the event ring so the IRQ handler can drain it, then MSI/MSI-X — plus IRQ chaining in the kernel, which xHCI currently breaks for e1000 on a shared line.
 4. Make scheduling SMP-aware or explicitly keep APs disabled in normal configs.

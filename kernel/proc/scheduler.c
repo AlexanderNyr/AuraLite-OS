@@ -14,6 +14,7 @@
 #include "kernel/proc/thread.h"
 #include "kernel/mm/kheap.h"
 #include "kernel/mm/slab.h"
+#include "kernel/mm/aspace.h"
 #include "kernel/arch/x86_64/paging.h"
 #include "kernel/arch/x86_64/cpu.h"
 #include "kernel/arch/x86_64/tss.h"
@@ -166,7 +167,11 @@ void schedule(void) {
         set_syscall_stack(kstack_top);
     }
 
-    if (next && next->pml4_phys != 0) {
+    if (next && next->aspace != NULL) {
+        /* The address-space object is the sole owner and authority for the
+         * user page-table root; the TCB stores no duplicate PML4 mirror. */
+        ASSERT(next->aspace->pml4_phys != 0);
+
         /* R5 (ledger RES-15): the one-time receipt that a USER
          * thread runs off the BSP.  The runqueues, least-loaded
          * placement and stealing landed at SMP 3.2; the status row
@@ -179,10 +184,10 @@ void schedule(void) {
             kprintf("[sched] R5 receipt: user thread pid=%d on AP cpu=%u\n",
                     (int)next->id, (unsigned)cl->cpu_id);
         }
-        paging_switch_to(next->pml4_phys);
+        paging_switch_to(next->aspace->pml4_phys);
     } else if (next) {
-        /* Idle/kernel threads have no address space of their own.  Do NOT
-         * simply keep the previous user process' CR3 (the pre-SMP trick):
+        /* Threads without an address-space object are kernel/idle threads.
+         * Do NOT simply keep the previous user process' CR3 (the pre-SMP trick):
          * on SMP that process can exit and have its whole address space --
          * including the PML4 frame itself -- reaped by ANOTHER CPU (its
          * "is cur_cr3 == zombie pml4?" guard only protects the CPU doing

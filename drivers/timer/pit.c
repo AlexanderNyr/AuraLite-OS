@@ -16,8 +16,9 @@
 #include "kernel/proc/scheduler.h"
 #include "kernel/proc/thread.h"
 #include "kernel/proc/signal.h"
+#include "kernel/proc/wait_queue.h"
 #include "kernel/lib/kprintf.h"
-#include "kernel/fs/buffer_cache.h"   /* RESIDUE2 T3: bc_tick() 1 Hz drain */
+#include "kernel/fs/buffer_cache.h"   /* RESIDUE2 T3: writeback worker */
 #include "kernel/time.h"              /* RESIDUE2 T1: itimer_account_cpu() */
 #include "kernel/lib/atomic_compat.h"
 
@@ -47,6 +48,73 @@
 static volatile uint64_t timer_ticks    = 0;
 static uint32_t          timer_freq_hz  = 0;
 
+/* The periodic buffer-cache writeback is process-context work.  The PIT
+ * handler only queues one pending wake; the worker performs the bounded
+ * device writes outside interrupt context.  bc_work_lock closes the
+ * flag-check/sleep race between the worker and the IRQ-side waker. */
+static struct wait_queue bc_work_wq;
+static spinlock_t bc_work_lock = SPINLOCK_UNLOCKED;
+static volatile int bc_work_pending = 0;
+static volatile int bc_worker_state = 0; /* 0=stopped, 1=starting, 2=ready */
+
+static void bc_writeback_worker(void *arg) {
+    (void)arg;
+
+    for (;;) {
+        uint64_t flags = spinlock_acquire_irqsave(&bc_work_lock);
+        while (!__atomic_load_n(&bc_work_pending, __ATOMIC_ACQUIRE)) {
+            wq_wait(&bc_work_wq, &bc_work_lock);
+        }
+        __atomic_store_n(&bc_work_pending, 0, __ATOMIC_RELEASE);
+        spinlock_release_irqrestore(&bc_work_lock, flags);
+
+        /* bc_tick() is now strictly worker-context: it may call the
+         * synchronous block-device path and kprintf, neither of which
+         * belongs in a hardware interrupt handler. */
+        bc_tick();
+    }
+}
+
+static void bc_writeback_wake_from_irq(void) {
+    if (__atomic_load_n(&bc_worker_state, __ATOMIC_ACQUIRE) != 2)
+        return;
+
+    /* Take the same condition lock used by the worker around its
+     * pending check and wait-queue insertion.  This makes a wake either
+     * visible before the check or guaranteed to find the queued worker. */
+    uint64_t flags = spinlock_acquire_irqsave(&bc_work_lock);
+    __atomic_store_n(&bc_work_pending, 1, __ATOMIC_RELEASE);
+    wq_wake_one(&bc_work_wq);
+    spinlock_release_irqrestore(&bc_work_lock, flags);
+}
+
+int pit_start_writeback_worker(void) {
+    if (!sched_is_ready())
+        return -1;
+
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&bc_worker_state, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return expected == 2 ? 0 : -1;
+    }
+
+    wq_init(&bc_work_wq);
+    spinlock_init(&bc_work_lock);
+    __atomic_store_n(&bc_work_pending, 0, __ATOMIC_RELAXED);
+
+    if (!kthread_create(bc_writeback_worker, NULL, "bc-writeback")) {
+        __atomic_store_n(&bc_worker_state, 0, __ATOMIC_RELEASE);
+        kprintf("[bc] WARNING: could not start writeback worker; "
+                "periodic cache draining is disabled\n");
+        return -1;
+    }
+
+    /* Publish readiness only after the queue, lock and worker exist. */
+    __atomic_store_n(&bc_worker_state, 2, __ATOMIC_RELEASE);
+    kprintf("[bc] writeback worker started\n");
+    return 0;
+}
+
 /* Vector-32 handler: bump the monotonic counter, then drive the scheduler.
  * Minimal work at interrupt level (safety rule 9): just a counter increment
  * and a quantum check.  sched_tick is a no-op until the scheduler is ready.
@@ -72,11 +140,9 @@ static void timer_irq_handler(struct registers *regs) {
          * O4 wait_queue fix. */
         if (timer_freq_hz != 0 && (timer_ticks % timer_freq_hz) == 0) {
             gui_poke();
-            /* RESIDUE2 T3 (writeback): the seconds tick is also the
-             * buffer cache's periodic drain — a hard kill of the VM can
-             * lose at most ~1 s of deferred stores.  No-op before
-             * bc_init(). */
-            bc_tick();
+            /* RESIDUE2 T3 (writeback): queue the one-second cache drain.
+             * The IRQ never performs device I/O or console output itself. */
+            bc_writeback_wake_from_irq();
         }
     }
     if (sched_is_ready()) {

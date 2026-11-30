@@ -778,6 +778,13 @@ void kmain(boot_info_t *boot_info) {
     ahci_init();
     ahci_self_test();
     ahci_register_blkdevs();   /* PARITY P1: ports become blkdev ids */
+    /* RESIDUE2 T3: start writeback only after the cache, scheduler and
+     * block-device registry are ready.  PIT IRQs now wake this worker
+     * instead of issuing synchronous device writes in interrupt context. */
+    if (pit_start_writeback_worker() != 0) {
+        kprintf("[bc] WARNING: periodic writeback worker unavailable; "
+                "dirty data will drain on eviction/sync/halt\n");
+    }
     if (diskfs_init() == 0) {
         vfs_mount("/disk", &diskfs_ops, NULL);
         diskfs_self_test();

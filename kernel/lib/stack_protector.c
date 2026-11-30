@@ -6,6 +6,7 @@
 #include "kernel/arch/x86_64/diagnostics.h"
 #include "kernel/proc/scheduler.h"
 #include "kernel/proc/thread.h"
+#include "kernel/mm/aspace.h"
 #include "kernel/boot_info.h"
 
 extern void kernel_halt(void);
@@ -109,7 +110,8 @@ void __stack_chk_fail(void) {
     if (cur) {
         diag_field_str("thread", cur->name);
         diag_field_hex("tid", cur->id);
-        diag_field_hex("thread-pml4-phys", cur->pml4_phys);
+        diag_field_hex("thread-pml4-phys",
+                       cur->aspace ? cur->aspace->pml4_phys : 0);
 
         uint64_t usable = (uint64_t)(uintptr_t)cur->kernel_stack;
         uint64_t top    = usable + (uint64_t)THREAD_STACK_SIZE;

@@ -2,6 +2,22 @@
 
 All notable changes to AuraLite OS. Dates are ISO 8601 (Europe/Moscow local).
 
+## [G1b.3 — Scheduler and paging address_space migration] (2026-11-30)
+
+### Changed
+- Migrated scheduler address-space switching to use `TCB::aspace->pml4_phys` as the authoritative source of the active user page-table root.
+- Removed the temporary non-owning `TCB::pml4_phys` compatibility mirror and migrated remaining kernel consumers to `address_space_t`.
+- Added temporary TCB references for registry lookups and enumeration, with explicit release APIs, so callers cannot accidentally use a TCB after the reaper has reclaimed it.
+- Updated zombie reaping to defer TCB destruction while outstanding lookup references remain.
+- Added address-space acquire/replace helpers to protect address-space references during concurrent access and replacement.
+- Made address-space reference-count locking IRQ-safe in the kernel build.
+- Removed the obsolete `TCB_PML4` assembly-offset export after eliminating the TCB mirror.
+- Extended `test_aspace.c` with adversarial reference-accounting, VMA ownership and pthread contention tests; all 10 test groups pass.
+
+### Notes
+- G1b.3 migrates scheduler and runtime address-space ownership to `address_space_t`; coherent fork snapshots, asynchronous TLB shootdown completion, SysV SHM attachment ownership and exec/reaper edge cases remain separate G1b.4–G1b.6 work.
+
+
 ## [G1b.1 & G1b.2 — GUIMODERN address_space ownership] (2026-11-29)
 
 ### Changed

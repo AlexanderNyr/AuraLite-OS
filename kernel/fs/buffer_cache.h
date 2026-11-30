@@ -113,11 +113,10 @@ void bc_flush_all(void);
  * any command failed (failed buffers are left dirty for a retry). */
 int bc_flush_range(int dev, uint64_t first_block, uint64_t nblocks);
 
-/* RESIDUE2 T3 (writeback): the 1 Hz drain.  Flush up to 256 dirty
- * buffers per call (coldest first) and print the deferred/flushed
- * receipt when anything was written.  Hooked from the BSP seconds tick
- * in drivers/timer/pit.c; a hard VM kill therefore loses at most ~1 s
- * of stores.  Safe to call before bc_init() (no-op). */
+/* RESIDUE2 T3 (writeback): one bounded 1 Hz drain pass, called only by
+ * the process-context writeback worker (never from IRQ context).  Flushes
+ * at most 256 dirty 4 KiB buffers (1 MiB), coldest first, and prints
+ * the receipt when anything was written.  Safe before bc_init() (no-op). */
 void bc_tick(void);
 
 /* Evict the least recently used clean buffer to make space. 
@@ -139,7 +138,7 @@ bool bc_evict(void);
  * the number of 512-byte sectors (a 4 KiB FS block is count=8).
  * Return 0 on success, -1 on any cache/device error.  RESIDUE2 T3:
  * writes are WRITE-BACK (the buffer is marked dirty; eviction, the
- * 1 Hz bc_tick(), bc_flush_all/fs_cache_sync and kernel_halt provide
+ * 1 Hz writeback worker (bc_tick()), bc_flush_all/fs_cache_sync and kernel_halt provide
  * durability).  On a write error a partially-written buffer set may be
  * left dirty; bc_flush_all will retry it, so callers should treat the
  * error as "I/O failed", not "nothing was written".
