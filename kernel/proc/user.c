@@ -105,8 +105,10 @@ static void user_test_thread(void *arg) {
         return;
     }
 
-    cur->aspace = shell_as; /* transfer the constructor's initial reference */
-    cur->pml4_phys = shell_as->pml4_phys; /* G1b.3 scheduler mirror */
+    address_space_t *old_aspace =
+        (address_space_t *)thread_aspace_replace(cur, shell_as);
+    if (old_aspace)
+        (void)address_space_release(old_aspace, NULL);
 
     /* Switching CR3 changes execution context, not ownership references. */
     paging_switch_to(shell_as->pml4_phys);

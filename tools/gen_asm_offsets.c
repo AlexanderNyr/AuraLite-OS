@@ -39,7 +39,6 @@ static int emit_offsets(FILE *out) {
     EMIT_OFFSET(out, "TCB_RSP",      tcb_t, rsp);
     EMIT_OFFSET(out, "TCB_TLS_BASE", tcb_t, tls_base);
     EMIT_OFFSET(out, "TCB_USER_GS",  tcb_t, user_gs_base);
-    EMIT_OFFSET(out, "TCB_PML4",     tcb_t, pml4_phys);
     fprintf(out, "%%define %-12s %lu\n", "TCB_SIZE", (unsigned long)sizeof(tcb_t));
     /* SMP step 3.2 parking flag: context_switch() sets this right after the
      * final save completes (see thread.h / scheduler.c). */

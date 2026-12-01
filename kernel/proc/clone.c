@@ -2,9 +2,10 @@
  *
  * Real pthread support: do_clone() with CLONE_THREAD creates a task that
  * shares the caller's address_space object, runs on a caller-supplied user
- * stack, and (optionally) gets its own TLS base via CLONE_SETTLS.  The TCB's
- * pml4_phys is only a temporary non-owning scheduler mirror until G1b.3.  The
- * new thread returns 0 from clone() in user mode, like fork's child trampoline.
+ * stack, and (optionally) gets its own TLS base via CLONE_SETTLS.  The TCB
+ * owns the address_space reference; scheduler and diagnostics read the root
+ * from that object instead of maintaining a duplicate PML4 field.
+ * The new thread returns 0 from clone() in user mode, like fork's trampoline.
  */
 
 #include "kernel/proc/thread.h"
@@ -131,8 +132,10 @@ int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
         return -ESRCH;
     }
     child->aspace = shared_aspace;
-    child->pml4_phys = shared_aspace->pml4_phys; /* G1b.3 scheduler mirror */
-    child->parent = parent;
+    /* CLONE_THREAD tasks are not waitpid children.  Keep a scalar PPID only;
+     * retaining the creator TCB pointer would outlive that TCB on exit. */
+    child->parent = NULL;
+    proc_set_parent_pid(child, parent->id);
 
     /* User return frame: resume at the clone call site, on the new stack.
      * Q12: callee-saved user registers snapshot (see thread.h). */
@@ -194,9 +197,9 @@ int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
         if (!parent->sh_brk) {
             address_space_t *dead_as = child->aspace;
             child->aspace = NULL;
-            child->pml4_phys = 0;
             (void)address_space_release(dead_as, NULL);
             child->parent = NULL;
+            proc_set_parent_pid(child, 0);
             int abort_rc = thread_abort_unstarted(child);
             if (abort_rc != 0)
                 kprintf("[clone] FATAL: failed to abort incomplete pthread "
@@ -321,5 +324,6 @@ int64_t do_tkill(int64_t tid, int sig) {
     tcb_t *t = thread_get_by_pid((uint64_t)tid);
     if (!t) return -ESRCH;
     if (sig != 0) signal_send(t, sig);
+    thread_put_ref(t);
     return 0;
 }

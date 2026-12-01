@@ -5,6 +5,7 @@
 #include "kernel/mm/kheap.h"
 #include "kernel/mm/pmm.h"   /* FSMODERN M2: pool sized from usable RAM */
 #include "kernel/lib/string.h"
+#include "kernel/arch/arch.h"
 
 /* Global cache state */
 static struct buffer *bc_pool = NULL;
@@ -777,37 +778,61 @@ int fs_write_block(int dev, uint64_t lba, uint32_t count, const void *buf) {
     return 0;
 }
 
-/* RESIDUE2 T3 (writeback): the 1 Hz flush.  Called from the BSP's
- * seconds tick (drivers/timer/pit.c).  Bounded: at most
- * BC_TICK_FLUSH_BUDGET sectors per call so a format-sized burst cannot
- * stall the timer interrupt for seconds; the remainder drains on the
- * next ticks, on eviction, or at sync.  Prints the deferred/flushed
- * receipt only when the tick actually wrote something, so an idle
- * system stays quiet. */
-#define BC_TICK_FLUSH_BUDGET 256
+/* RESIDUE2 T3 (writeback): the 1 Hz flush worker.  The PIT only wakes
+ * this worker; this function is never called from interrupt context.
+ *
+ * The budget is 256 cache buffers (1 MiB) per wake.  Each block is
+ * flushed in its own short critical section.  Local interrupts stay
+ * disabled while bc_lock is held, so this worker cannot be preempted
+ * on the same CPU and leave another thread
+ * spinning forever on the cache lock.  try-acquire is intentional: if a
+ * different context already owns bc_lock, this tick is skipped rather than
+ * spinning behind a potentially preempted lock owner.  The current AHCI,
+ * NVMe and virtio-blk paths poll completion, so one 4 KiB write does not
+ * require interrupts to complete.
+ *
+ * Device I/O and receipt output now happen in ordinary kernel-thread
+ * context, never inside the PIT handler.  The remainder drains on later
+ * ticks, eviction, explicit sync, or halt. */
+#define BC_TICK_FLUSH_BUDGET_BUFFERS 256
 void bc_tick(void) {
     if (!bc_pool) return;
-    /* We run from the BSP's seconds interrupt.  A blocking acquire here
-     * would deadlock whenever the interrupted thread holds bc_lock
-     * (every cache access does, briefly) — and during a write burst the
-     * lock is held almost continuously.  Try-acquire and skip the tick
-     * otherwise: the burst is already being drained by eviction, and
-     * the next tick (or sync/halt) takes the rest. */
-    if (!spinlock_try_acquire(&bc_lock))
-        return;
-    uint64_t before = bc_flushed;
-    int budget = BC_TICK_FLUSH_BUDGET;
-    struct buffer *curr = lru_tail;           /* coldest dirty first */
-    while (curr && budget > 0) {
-        if (curr->dirty && curr->lock_count == 0) {
-            if (bc_sync(curr) != 0)
-                break;                        /* device error: retry next tick */
-            budget--;
+
+    uint32_t remaining = BC_TICK_FLUSH_BUDGET_BUFFERS;
+    uint32_t flushed_this_tick = 0;
+
+    while (remaining > 0) {
+        arch_irqflags_t irq_flags = arch_irq_save();
+        if (!spinlock_try_acquire(&bc_lock)) {
+            arch_irq_restore(irq_flags);
+            break;
         }
-        curr = curr->prev;
+
+        /* Pick the coldest currently-unpinned dirty buffer.  Re-scan for
+         * each block because other CPUs may change the LRU while IRQs are
+         * restored between writes. */
+        struct buffer *curr = lru_tail;
+        while (curr && (!curr->dirty || curr->lock_count != 0))
+            curr = curr->prev;
+
+        if (!curr) {
+            spinlock_release(&bc_lock);
+            arch_irq_restore(irq_flags);
+            break;
+        }
+
+        int rc = bc_sync(curr);
+        spinlock_release(&bc_lock);
+        arch_irq_restore(irq_flags);
+
+        if (rc != 0)
+            break; /* device error: leave it dirty and retry next tick */
+
+        remaining--;
+        flushed_this_tick++;
     }
-    spinlock_release(&bc_lock);
-    if (bc_flushed > before)
+
+    if (flushed_this_tick)
         bc_writeback_receipt();
 }
 

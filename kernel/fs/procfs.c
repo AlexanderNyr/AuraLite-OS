@@ -12,6 +12,7 @@
 #endif  /* AURALITE_VERSION for /proc/version (OTA O2; arch-free: the parity lanes compile this file as rv64/a64/i386) */
 #include "kernel/mm/pmm.h"
 #include "kernel/mm/kheap.h"
+#include "kernel/mm/aspace.h"
 #include "kernel/proc/thread.h"
 #include "kernel/proc/scheduler.h"
 #include "kernel/net/netdev.h"
@@ -214,9 +215,11 @@ static struct vnode *procfs_lookup(void *fs_data, const char *path) {
     if (*p >= '0' && *p <= '9') {
         const char *end;
         uint64_t pid = parse_pid(p, &end);
-        if (!thread_get_by_pid(pid)) {
+        tcb_t *found = thread_get_by_pid(pid);
+        if (!found) {
             return NULL; /* Process not found */
         }
+        thread_put_ref(found);
         if (*end == '\0') {
             struct vnode *vn = get_procfs_vnode();
             ksnprintf(vn->name, sizeof(vn->name), "%llu", (unsigned long long)pid);
@@ -307,6 +310,7 @@ static int procfs_readdir(struct vnode *vn, struct vfs_dirent *out, int max) {
             out[n].inode = (list[i]->id << 16) | 10;
             n++;
         }
+        thread_put_all(list, count);
         return n;
     }
     if ((vn->inode_id & 0xFFFF) == 10) { /* /proc/<pid> directory */
@@ -407,7 +411,14 @@ static int64_t procfs_read(struct vnode *vn, uint64_t pos, void *buf, uint64_t c
              * (return addresses).  Best-effort: unmapped pages just stop
              * the scan for that thread. */
 #ifdef __x86_64__
-            if (t->saved_user_rip && t->pml4_phys) {
+            address_space_t *as =
+                (address_space_t *)thread_aspace_acquire(t);
+            uint64_t pml4 = as ? as->pml4_phys : 0;
+            if (as && t->saved_user_rip && pml4) {
+                /* Serialize the diagnostic page-table walk against munmap,
+                 * mprotect and first-touch publication (lock order:
+                 * address_space::vma_lock -> paging vm_lock). */
+                uint64_t as_vf = spinlock_acquire_irqsave(&as->vma_lock);
                 len += ksnprintf(text + len, sizeof(text) - len,
                                  "    stack:");
                 uint64_t deep[32];   /* ring: keeps the DEEPEST 32 */
@@ -415,7 +426,6 @@ static int64_t procfs_read(struct vnode *vn, uint64_t pos, void *buf, uint64_t c
                 uint64_t sp = t->saved_user_rsp & ~7ull;
                 for (int k = 0; k < 8192; k++, sp += 8) {
                     /* page-table walk (PML4->PDPT->PD->PT) */
-                    uint64_t pml4 = t->pml4_phys;
                     uint64_t *tab;
                     uint64_t entry;
                     #define PTE_ADDR(e) ((e) & 0x000FFFFFFFFFF000ull)
@@ -454,7 +464,7 @@ static int64_t procfs_read(struct vnode *vn, uint64_t pos, void *buf, uint64_t c
                 /* Saved kernel-stack words around t->rsp: the iret frame
                  * of a parked user thread (RIP,CS,RFLAGS,RSP,SS)
                  * pinpoints the exact user instruction it sits at. */
-                if (t->rsp && t->pml4_phys && t->state != THREAD_RUNNING
+                if (t->rsp && t->state != THREAD_RUNNING
                     && len < (int)sizeof(text) - 320) {
                     const uint64_t *ks = (const uint64_t *)t->rsp;
                     len += ksnprintf(text + len, sizeof(text) - len, "    kstk:");
@@ -463,9 +473,13 @@ static int64_t procfs_read(struct vnode *vn, uint64_t pos, void *buf, uint64_t c
                                          " %llx", (unsigned long long)ks[k]);
                     len += ksnprintf(text + len, sizeof(text) - len, "\n");
                 }
+                spinlock_release_irqrestore(&as->vma_lock, as_vf);
             }
+            if (as)
+                (void)address_space_release(as, NULL);
 #endif
         }
+        thread_put_all(list, n);
     } else if (vn->inode_id == 5) {
         /* Linux-style jiffie counters: user/nice/system/idle, in PIT ticks.
          * AuraLite doesn't distinguish user/nice/system time yet, so all
@@ -495,6 +509,7 @@ static int64_t procfs_read(struct vnode *vn, uint64_t pos, void *buf, uint64_t c
         for (int i = 0; i < nthreads; i++) {
             if (list[i]->state == THREAD_RUNNING || list[i]->state == THREAD_READY) runnable++;
         }
+        thread_put_all(list, nthreads);
         len = ksnprintf(text, sizeof(text), "%llu.%02llu %llu.%02llu %llu.%02llu %d/%d 0\n",
                         (unsigned long long)(busy_pct_x100 / 100), (unsigned long long)(busy_pct_x100 % 100),
                         (unsigned long long)(busy_pct_x100 / 100), (unsigned long long)(busy_pct_x100 % 100),
@@ -556,11 +571,16 @@ static int64_t procfs_read(struct vnode *vn, uint64_t pos, void *buf, uint64_t c
             const char *st = (t->state == THREAD_RUNNING) ? "Running" :
                              (t->state == THREAD_READY)   ? "Ready"   :
                              (t->state == THREAD_BLOCKED) ? "Blocked" : "Dead";
+            address_space_t *as =
+                (address_space_t *)thread_aspace_acquire(t);
+            uint64_t pml4 = as ? as->pml4_phys : 0;
             len = ksnprintf(text, sizeof(text),
                             "Name:\t%s\nState:\t%s\nPID:\t%llu\nPPID:\t%llu\nPML4:\t0x%llx\n",
                             t->name, st, (unsigned long long)t->id,
-                            (unsigned long long)(t->parent ? t->parent->id : 0),
-                            (unsigned long long)t->pml4_phys);
+                            (unsigned long long)proc_parent_pid(t),
+                            (unsigned long long)pml4);
+            if (as)
+                (void)address_space_release(as, NULL);
             /* WR-2 spin diagnosis: the in-flight syscall (captured at the
              * SYSCALL gate) plus the sampled user RIP (caught by the timer
              * tick, isr.c) make a wedged thread readable from /proc. */
@@ -580,9 +600,10 @@ static int64_t procfs_read(struct vnode *vn, uint64_t pos, void *buf, uint64_t c
             len = ksnprintf(text, sizeof(text), "%llu (%s) %c %llu %llu\n",
                             (unsigned long long)t->id, t->name,
                             (t->state == THREAD_RUNNING) ? 'R' : (t->state == THREAD_READY) ? 'r' : (t->state == THREAD_BLOCKED) ? 'S' : 'Z',
-                            (unsigned long long)(t->parent ? t->parent->id : 0),
+                            (unsigned long long)proc_parent_pid(t),
                             (unsigned long long)t->quantum);
         }
+        thread_put_ref(t);
     }
 
     if (pos >= (uint64_t)len) return 0;

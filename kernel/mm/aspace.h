@@ -1,8 +1,8 @@
 /* aspace.h — reference-counted user address-space object.
  *
  * The object is the sole owner of its PML4 root and address-space-wide
- * metadata.  TCB::pml4_phys remains a temporary, non-owning scheduler mirror
- * until the G1b.3 scheduler/paging migration is complete.
+ * metadata.  G1b.3 removes the TCB's duplicate PML4 mirror: all runtime
+ * consumers obtain the root from this object.
  */
 #ifndef AURALITE_MM_ASPACE_H
 #define AURALITE_MM_ASPACE_H

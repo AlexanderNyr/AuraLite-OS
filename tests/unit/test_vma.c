@@ -43,6 +43,10 @@ void vfs_ofd_put(struct ofd *o) { if (o) o->refcount--; }
 static struct ofd fake_ofd;
 uint64_t boot_get_hhdm_offset(void) { return 0; }
 void paging_map(uint64_t virt, uint64_t phys, uint64_t flags) { (void)virt; (void)phys; (void)flags; }
+uint64_t paging_get_phys(uint64_t virt) {
+    (void)virt;
+    return 0;
+}
 void kprintf(const char *fmt, ...) { (void)fmt; }
 void spinlock_init(spinlock_t *lock) { (void)lock; }
 uint64_t spinlock_acquire_irqsave(spinlock_t *lock) { (void)lock; return 0; }

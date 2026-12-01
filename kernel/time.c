@@ -283,6 +283,7 @@ void itimer_tick_real(uint64_t current_ticks) {
             }
         }
     }
+    thread_put_all(list, n);
 }
 
 /* Called from scheduler for VIRTUAL / PROF */

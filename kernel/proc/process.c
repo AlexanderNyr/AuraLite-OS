@@ -1,8 +1,8 @@
 /* process.c — per-process address spaces: fork, execve, wait4, spawn.
  *
  * Each user TCB owns one reference to an address_space object.  That object
- * owns its PML4 and VMA metadata; pml4_phys in the TCB is a non-owning mirror
- * retained only until the G1b.3 scheduler/paging migration.
+ * owns its PML4 and VMA metadata; all runtime consumers obtain the root
+ * through the TCB's protected address_space pointer.
  */
 
 #include <stdint.h>
@@ -87,8 +87,8 @@ static uint64_t choose_user_stack_top(void) {
 }
 
 /* Runtime constructor: the returned initial reference is transferred to
- * the TCB that receives this address space.  TCB::pml4_phys is only a
- * compatibility mirror for the scheduler until G1b.3. */
+ * the TCB that receives this address space.  No PML4 mirror is stored in
+ * the TCB; scheduling and diagnostics read the root from TCB::aspace. */
 address_space_t *address_space_create(uint64_t pml4_phys) {
     if (pml4_phys == 0 || pml4_phys == paging_get_kernel_pml4())
         return NULL;
@@ -515,9 +515,8 @@ load_and_jump(const void *elf_data, uint64_t elf_size) {
  * returns to user mode at the fork() call site with RAX=0. */
 static void fork_child_entry(void *arg) {
     (void)arg;
-    /* The TCB's address_space owns the cloned PML4; pml4_phys is only the
-     * scheduler compatibility mirror until G1b.3. The scheduler has already
-     * switched CR3 to it. We just need to return to user mode
+    /* The TCB's address_space object owns the cloned PML4. The scheduler has
+     * already switched CR3 to it. We just need to return to user mode
      * at the saved user RIP with RAX=0 (fork return for the child).  We
      * read the fork frame from the TCB (not from the global syscall_saved_*
      * registers, which the parent has long since overwritten with later
@@ -608,8 +607,8 @@ int64_t do_fork(void) {
     }
 
     child->aspace = child_aspace;
-    child->pml4_phys = child_aspace->pml4_phys; /* G1b.3 scheduler mirror */
     child->parent = parent;
+    proc_set_parent_pid(child, parent ? parent->id : 0);
 
     /* Snapshot the user return frame before the parent can issue another
      * syscall and overwrite the per-CPU syscall save slots. */
@@ -666,7 +665,6 @@ int64_t do_fork(void) {
             /* Release the child's address-space object reference. */
             address_space_t *dead_as = child->aspace;
             child->aspace = NULL;
-            child->pml4_phys = 0;
             (void)address_space_release(dead_as, NULL);
 
             /* The child was never published, so it must not become a zombie. */
@@ -692,7 +690,6 @@ int64_t do_fork(void) {
             address_space_t *dead_as = child->aspace;
             child->aspace = NULL;
             child_aspace = NULL;
-            child->pml4_phys = 0;
             (void)address_space_release(dead_as, NULL);
 
             /* sysvipc_fork_inherit() rolls back its partial SHM inheritance;
@@ -1106,14 +1103,12 @@ static int64_t execve_image(const char *path, struct exec_args *ea, int depth) {
      * For now, detach the current TCB's attachments before changing AS. */
     sysvipc_shm_detach_all(cur);
 
-    address_space_t *old_aspace = cur->aspace;
-    ASSERT(old_aspace != NULL || cur->pml4_phys == 0);
-
-    /* 4) Switch to the new address space and update the current TCB. */
+    /* 4) Switch to the new address space and atomically transfer the TCB's
+     * owning pointer.  A procfs reader that already acquired the old object
+     * keeps it alive with its own transient reference. */
     paging_switch_to(new_pml4);
-
-    cur->aspace = new_aspace;
-    cur->pml4_phys = new_aspace->pml4_phys; /* G1b.3 scheduler mirror */
+    address_space_t *old_aspace =
+        (address_space_t *)thread_aspace_replace(cur, new_aspace);
 
     cur->persona = lx_path_is_lx(path)
                  ? PERSONA_LX
@@ -1419,10 +1414,10 @@ int64_t process_spawn_argv(const char *path, uint64_t user_argv) {
     /* The new address_space starts with an empty VMA list. */
 
     /* Create a thread that will load the ELF in its own address space. */
-    /* The scheduler still consumes the non-owning pml4_phys mirror until
-     * G1b.3.  It switches to this new root before spawn_thread() runs; the
-     * kernel half is shared, so VFS I/O remains available while elf_load()
-     * populates this child's user half. */
+    /* The scheduler resolves this thread's root through its address_space.
+     * It switches to the new root before spawn_thread() runs; the kernel half
+     * is shared, so VFS I/O remains available while elf_load() populates the
+     * child's user half. */
 
     /* Allocate a copy of the path string (the caller's stack might change). */
     char *path_copy = kmalloc(strlen(path) + 1);
@@ -1483,8 +1478,8 @@ int64_t process_spawn_argv(const char *path, uint64_t user_argv) {
         return -EAGAIN;
     }
     child->aspace = new_aspace;
-    child->pml4_phys = new_aspace->pml4_phys; /* G1b.3 scheduler mirror */
     child->parent = sched_current();
+    proc_set_parent_pid(child, child->parent ? child->parent->id : 0);
     /* LX_COMPAT L1: spawn loads the ELF through its own path (below),
      * not through execve_image(), so the /linux prefix rule must be
      * applied HERE too — the shell spawns commands, and a direct

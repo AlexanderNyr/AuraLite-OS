@@ -27,6 +27,7 @@
 #include "kernel/net/socket.h"
 #include "kernel/arch/x86_64/paging.h"
 #include "kernel/arch/x86_64/cpu.h"
+#include "kernel/arch/x86_64/irqflags.h"
 #include "kernel/arch/x86_64/smp.h"
 #include "kernel/arch/x86_64/lapic.h"
 #include "kernel/fs/vfs.h"      /* fdtab_alloc (per-thread FD table) */
@@ -57,7 +58,11 @@ static int all_threads_count = 0;
 static spinlock_t thread_registry_lock = SPINLOCK_UNLOCKED;
 
 void thread_register_tcb(tcb_t *tcb) {
+    if (!tcb) return;
     uint64_t flags = spinlock_acquire_irqsave(&thread_registry_lock);
+    tcb->lookup_refs = 0;
+    tcb->lookup_blocked = 0;
+    spinlock_init(&tcb->aspace_lock);
     if (all_threads_count < 128) {
         all_threads[all_threads_count++] = tcb;
     }
@@ -65,7 +70,11 @@ void thread_register_tcb(tcb_t *tcb) {
 }
 
 void thread_deregister_tcb(tcb_t *tcb) {
+    if (!tcb) return;
     uint64_t flags = spinlock_acquire_irqsave(&thread_registry_lock);
+    /* Close the lookup gate before dropping registry membership.  A reader
+     * either acquired a pin under this lock, or can no longer find the TCB. */
+    tcb->lookup_blocked = 1;
     for (int i = 0; i < all_threads_count; i++) {
         if (all_threads[i] == tcb) {
             all_threads[i] = all_threads[all_threads_count - 1];
@@ -74,14 +83,37 @@ void thread_deregister_tcb(tcb_t *tcb) {
         }
     }
     spinlock_release_irqrestore(&thread_registry_lock, flags);
+
+    /* The caller owns the final destruction path.  Do not release any TCB
+     * resources until every lookup that won the registry race has finished.
+     * A reaper must not busy-spin here: on UP, the thread holding the last
+     * pin may be READY but unable to run while we monopolize the CPU.  Yield
+     * directly through schedule() (not sched_yield(), which re-enters the
+     * reaper) until the outstanding readers have dropped their references.
+     * This function is used only from normal thread context, never an IRQ. */
+    while (__atomic_load_n(&tcb->lookup_refs, __ATOMIC_ACQUIRE) != 0) {
+        arch_irqflags_t irq_flags = arch_irq_save();
+        tcb_t *current = sched_current();
+        if (current && current->state == THREAD_RUNNING)
+            current->state = THREAD_READY;
+        schedule();
+        arch_irq_restore(irq_flags);
+    }
 }
 
 tcb_t *thread_get_by_pid(uint64_t pid) {
     uint64_t flags = spinlock_acquire_irqsave(&thread_registry_lock);
     tcb_t *found = NULL;
     for (int i = 0; i < all_threads_count; i++) {
-        if (all_threads[i]->id == pid) {
-            found = all_threads[i];
+        tcb_t *candidate = all_threads[i];
+        if (candidate->id == pid && !candidate->lookup_blocked) {
+            uint32_t refs = __atomic_load_n(&candidate->lookup_refs,
+                                            __ATOMIC_RELAXED);
+            if (refs != UINT32_MAX) {
+                __atomic_add_fetch(&candidate->lookup_refs, 1,
+                                   __ATOMIC_RELAXED);
+                found = candidate;
+            }
             break;
         }
     }
@@ -90,13 +122,73 @@ tcb_t *thread_get_by_pid(uint64_t pid) {
 }
 
 int thread_get_all(tcb_t *out_list[], int max) {
+    if (!out_list || max <= 0) return 0;
     uint64_t flags = spinlock_acquire_irqsave(&thread_registry_lock);
     int n = 0;
     for (int i = 0; i < all_threads_count && n < max; i++) {
-        out_list[n++] = all_threads[i];
+        tcb_t *candidate = all_threads[i];
+        if (!candidate || candidate->lookup_blocked) continue;
+        uint32_t refs = __atomic_load_n(&candidate->lookup_refs,
+                                        __ATOMIC_RELAXED);
+        if (refs == UINT32_MAX) continue;
+        __atomic_add_fetch(&candidate->lookup_refs, 1, __ATOMIC_RELAXED);
+        out_list[n++] = candidate;
     }
     spinlock_release_irqrestore(&thread_registry_lock, flags);
     return n;
+}
+
+void thread_put_ref(tcb_t *tcb) {
+    if (!tcb) return;
+    uint32_t old = __atomic_fetch_sub(&tcb->lookup_refs, 1, __ATOMIC_RELEASE);
+    if (old == 0) {
+        /* Restore the counter rather than allowing an accidental double-put
+         * to wrap it and permanently pin the TCB. */
+        __atomic_fetch_add(&tcb->lookup_refs, 1, __ATOMIC_RELAXED);
+        kprintf("[thread] ERROR: lookup reference underflow\n");
+    }
+}
+
+void thread_put_all(tcb_t *list[], int count) {
+    if (!list || count <= 0) return;
+    for (int i = 0; i < count; i++) {
+        thread_put_ref(list[i]);
+        list[i] = NULL;
+    }
+}
+
+/* Take a transient reference while the TCB pointer is locked.  This closes
+ * the exec/procfs race: exec may replace the TCB's owning pointer immediately
+ * after this function returns, but it cannot destroy the old object while
+ * the caller holds the returned reference. */
+struct address_space *thread_aspace_acquire(tcb_t *tcb) {
+    if (!tcb) return NULL;
+    uint64_t flags = spinlock_acquire_irqsave(&tcb->aspace_lock);
+    address_space_t *as = (address_space_t *)tcb->aspace;
+    if (as && address_space_get(as) != 0)
+        as = NULL;
+    spinlock_release_irqrestore(&tcb->aspace_lock, flags);
+    return (struct address_space *)as;
+}
+
+/* Transfer new_aspace's existing reference into the TCB.  The caller remains
+ * responsible for releasing the returned old TCB-owned reference. */
+struct address_space *thread_aspace_replace(tcb_t *tcb,
+                                            struct address_space *new_aspace) {
+    if (!tcb) return NULL;
+    uint64_t flags = spinlock_acquire_irqsave(&tcb->aspace_lock);
+    struct address_space *old = tcb->aspace;
+    tcb->aspace = new_aspace;
+    spinlock_release_irqrestore(&tcb->aspace_lock, flags);
+    return old;
+}
+
+int thread_has_aspace(tcb_t *tcb) {
+    if (!tcb) return 0;
+    uint64_t flags = spinlock_acquire_irqsave(&tcb->aspace_lock);
+    int present = tcb->aspace != NULL;
+    spinlock_release_irqrestore(&tcb->aspace_lock, flags);
+    return present;
 }
 
 /* Dead threads cannot be freed by thread_exit() itself because it is still
@@ -130,22 +222,54 @@ void proc_children_link(tcb_t *parent, tcb_t *child) {
     uint64_t flags = spinlock_acquire_irqsave(&children_lock);
     child->sibling      = parent->child_head;
     child->parent       = parent;
+    child->parent_pid   = parent->id;
     parent->child_head  = child;
     parent->n_children++;
     spinlock_release_irqrestore(&children_lock, flags);
 }
 
 void proc_children_unlink(tcb_t *parent, tcb_t *child) {
-    if (!parent || !child) return;
+    if (!child) return;
     uint64_t flags = spinlock_acquire_irqsave(&children_lock);
-    tcb_t **pp = &parent->child_head;
-    while (*pp && *pp != child) pp = &(*pp)->sibling;
-    if (*pp) {
-        *pp = child->sibling;
-        child->sibling = NULL;
-        if (parent->n_children > 0) parent->n_children--;
+    /* NULL asks the helper to read the current parent under children_lock;
+     * callers such as the reaper must not evaluate child->parent outside it. */
+    if (!parent) parent = child->parent;
+    if (parent) {
+        tcb_t **pp = &parent->child_head;
+        while (*pp && *pp != child) pp = &(*pp)->sibling;
+        if (*pp) {
+            *pp = child->sibling;
+            if (parent->n_children > 0) parent->n_children--;
+        }
     }
+    if (child->parent == parent)
+        child->parent = NULL;
+    child->parent_pid = 0;
+    child->sibling = NULL;
     spinlock_release_irqrestore(&children_lock, flags);
+}
+
+void proc_set_parent_pid(tcb_t *child, uint64_t parent_pid) {
+    if (!child) return;
+    uint64_t flags = spinlock_acquire_irqsave(&children_lock);
+    child->parent_pid = parent_pid;
+    spinlock_release_irqrestore(&children_lock, flags);
+}
+
+int proc_is_child(tcb_t *parent, tcb_t *child) {
+    if (!parent || !child) return 0;
+    uint64_t flags = spinlock_acquire_irqsave(&children_lock);
+    int result = (child->parent == parent);
+    spinlock_release_irqrestore(&children_lock, flags);
+    return result;
+}
+
+uint64_t proc_parent_pid(tcb_t *child) {
+    if (!child) return 0;
+    uint64_t flags = spinlock_acquire_irqsave(&children_lock);
+    uint64_t pid = child->parent_pid;
+    spinlock_release_irqrestore(&children_lock, flags);
+    return pid;
 }
 
 /* OPT_PLAN.md O7: waiters in do_waitpid() block here instead of
@@ -272,8 +396,8 @@ static void setup_initial_stack(tcb_t *tcb, void (*fn)(void *), void *arg) {
 
 /* FIX_R3: kthread_create() is split into create and publish.  Callers that
  * must initialise TCB fields beyond the baked-in defaults (clone/fork/spawn
- * set address_space, the temporary pml4_phys mirror, fork_user_*, tls_base,
- * fd tables and credentials AFTER creation) MUST use
+ * set address_space, fork_user_*, tls_base, fd tables and credentials AFTER
+ * creation) MUST use
  * kthread_create_unstarted() + kthread_start() around
  * their initialisation: a plain kthread_create() enqueues the TCB onto a
  * run queue immediately, and on SMP a REMOTE cpu is not stopped by the
@@ -341,9 +465,8 @@ tcb_t *kthread_create_unstarted(void (*fn)(void *), void *arg,
      * Allocation failure degrades to the fallback table, exactly as before.
      * cloexec starts clear (fdtab_alloc zeroes the table). */
     tcb->fdtab = fdtab_alloc();
-    thread_register_tcb(tcb);
-    /* NOT enqueued yet: the caller completes field initialisation and then
-     * publishes the thread with kthread_start(). */
+    /* NOT registered or enqueued yet: callers finish every field first.
+     * kthread_start() publishes the completed TCB to both registry and queue. */
     return tcb;
 }
 
@@ -351,9 +474,12 @@ tcb_t *kthread_create_unstarted(void (*fn)(void *), void *arg,
  * After this returns the thread may run on ANY cpu, so every TCB field
  * the entry path or the scheduler reads must already be set. */
 void kthread_start(tcb_t *tcb) {
-    /* Fresh thread: nobody else can hold the claim, so this always wins;
-     * keep the claim discipline uniform with every other enqueue site. */
+    if (!tcb) return;
+    /* Fresh thread: nobody else can hold the claim, so this always wins.
+     * Publish only after all caller-owned fields (notably aspace) are ready;
+     * registry readers must never observe a half-initialized TCB. */
     if (__sync_lock_test_and_set(&tcb->on_queue, 1) == 0) {
+        thread_register_tcb(tcb);
         sched_add_thread(tcb);
     }
 }
@@ -609,8 +735,7 @@ static void close_process_fds(tcb_t *t) {
  * away from, and must not enter the zombie lifecycle.
  *
  * Address-space ownership is NOT handled here. Callers must release and
- * clear the TCB's owning address_space reference (and its non-owning PML4
- * mirror) before invoking this function.
+ * clear the TCB's owning address_space reference before invoking this function.
  */
 int thread_abort_unstarted(tcb_t *tcb) {
     if (!tcb)
@@ -620,8 +745,7 @@ int thread_abort_unstarted(tcb_t *tcb) {
     if (tcb->state != THREAD_READY ||
         tcb->switch_parked == 0 ||
         tcb->on_queue != 0 ||
-        tcb->aspace != NULL ||
-        tcb->pml4_phys != 0) {
+        tcb->aspace != NULL) {
         kprintf("[thread] refusing to abort published thread "
                 "'%s' (tid %llu)\n",
                 tcb->name, (unsigned long long)tcb->id);
@@ -630,10 +754,7 @@ int thread_abort_unstarted(tcb_t *tcb) {
 
     /* Normally an unstarted child has not been linked yet. Keep this
      * defensive unlink so abort remains safe if a caller linked it early. */
-    if (tcb->parent) {
-        proc_children_unlink(tcb->parent, tcb);
-        tcb->parent = NULL;
-    }
+    proc_children_unlink(NULL, tcb);
 
     /* Remove the TCB from global lookup before releasing its memory. */
     thread_deregister_tcb(tcb);
@@ -715,34 +836,27 @@ void thread_reap_zombies(void) {
         tcb_t *z = reap;
         reap = z->next;
 
-        /* Every TCB owns exactly one address_space reference.  The object
-         * itself owns the PML4 and VMA list; the last release destroys both.
-         * Keep pml4_phys only as a temporary, non-owning scheduler mirror
-         * until G1b.3 removes that field. */
+        /* No new registry reader may acquire this TCB after this point, and
+         * all readers that acquired it earlier must finish before we touch
+         * its address space, stack or storage. */
+        thread_deregister_tcb(z);
+
+        /* Every TCB owns exactly one address_space reference.  Detach it
+         * only after registry pins have drained; final release owns PML4,
+         * VMA and address-space object teardown. */
         uint64_t reaped_frames = 0;
         uint32_t zrefs_after = 0;
-        if (z->aspace) {
-            address_space_t *dead_as = z->aspace;
-            z->aspace = NULL;
-            if (z->pml4_phys != dead_as->pml4_phys) {
-                kprintf("[thread] WARN: TCB/aspace PML4 mirror mismatch "
-                        "(tid %llu)\n", (unsigned long long)z->id);
-            }
-            z->pml4_phys = 0;
+        address_space_t *dead_as =
+            (address_space_t *)thread_aspace_replace(z, NULL);
+        if (dead_as)
             reaped_frames = address_space_release(dead_as, &zrefs_after);
-        } else if (z->pml4_phys != 0) {
-            /* A user TCB without its owning object violates G1b.1.  Do not
-             * free the raw root here: its ownership cannot be established. */
-            kprintf("[thread] ERROR: TCB %llu has PML4 without address_space\n",
-                    (unsigned long long)z->id);
-            z->pml4_phys = 0;
-        }
         /* RESIDUE2 T1: leave the parent/child process table before the TCB
          * is zeroed — after adoption the parent may be init, whose list
          * would otherwise keep a pointer to freed memory. */
-        if (z->parent) {
-            proc_children_unlink(z->parent, z);
-        }
+        /* Always take children_lock, even for an orphan. Parent-id readers
+         * use the same lock to copy the scalar PID before looking up/pinning
+         * the parent through the registry. */
+        proc_children_unlink(NULL, z);
         /* RESIDUE3 C2: one line per reaped thread, always with its frame
          * count — for a shared address space the line says so and names the
          * owners still alive, which is what makes "every zombie was reaped"
@@ -756,7 +870,6 @@ void thread_reap_zombies(void) {
                 z->name, (unsigned long long)z->id,
                 (unsigned long long)reaped_frames,
                 (unsigned long long)zrefs_after);
-        thread_deregister_tcb(z);
         thread_free_kernel_stack(z);
         /* W32A-14: drop this thread's reference to the group's shared break
          * cell; the last member out frees it.  Runs under zombie_lock on the
@@ -835,9 +948,11 @@ void thread_exit_with_code(int code) {
                  * so no dangling parent pointer survives; the reaper will
                  * not need to unlink it. */
                 c->parent = NULL;
+                c->parent_pid = 0;
                 c->sibling = NULL;
             } else {
                 c->parent = init_task;
+                c->parent_pid = init_task->id;
                 c->sibling = init_task->child_head;
                 init_task->child_head = c;
                 c->orphan_adopted = 1;
@@ -864,6 +979,7 @@ void thread_exit_with_code(int code) {
         while (c) {
             tcb_t *next = c->sibling;
             c->parent = NULL;
+            c->parent_pid = 0;
             c->sibling = NULL;
             if (c->state == THREAD_DEAD && !c->waited) {
                 c->waited = 1;
@@ -874,14 +990,32 @@ void thread_exit_with_code(int code) {
         self->n_children = 0;
         spinlock_release_irqrestore(&children_lock, cf);
     }
+    if (init_task)
+        thread_put_ref(init_task);
 
     /* If we have NO parent or it's a kernel thread (parent NULL), mark
      * ourselves as immediately collectable — no one will wait4 for us. */
-    if (self->parent == NULL) {
+    uint64_t parent_pid = proc_parent_pid(self);
+    if (parent_pid == 0) {
         self->waited = 1;
-    } else if (self->parent->state != THREAD_DEAD) {
-        /* POSIX: a child's termination posts SIGCHLD to its parent. */
-        signal_send(self->parent, SIGCHLD);
+    } else {
+        tcb_t *parent = thread_get_by_pid(parent_pid);
+        if (parent) {
+            if (parent->state != THREAD_DEAD) {
+                /* POSIX: a child's termination posts SIGCHLD to its parent. */
+                signal_send(parent, SIGCHLD);
+            } else {
+                /* A dead parent cannot collect a new zombie.  Linked process
+                 * children are concurrently adopted (or detached) by its
+                 * exit path; this also collects unlinked CLONE_THREAD tasks. */
+                self->waited = 1;
+            }
+            thread_put_ref(parent);
+        } else {
+            /* A parent already removed from lookup cannot collect this
+             * zombie; this is the same orphan case as parent==NULL. */
+            self->waited = 1;
+        }
     }
 
     zombie_enqueue(self);
