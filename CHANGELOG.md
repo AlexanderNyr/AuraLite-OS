@@ -37,6 +37,395 @@ All notable changes to AuraLite OS. Dates are ISO 8601 (Europe/Moscow local).
 - Continue with G1b.3–G1b.6: scheduler/PML4 migration, consistent fork snapshot, SysV SHM attachment ownership, and complete exec/reaper/VM edge-case closure.
 - Add kernel-level regression coverage for actual VMA operations and mmap/munmap/mprotect paths, and verify address-space teardown and TLB invalidation under SMP/QEMU before declaring the overall G1b phase complete.
 
+## [FSMODERN M6an — VFS readdir prelookup through mount append] 2026-11-24
+
+GitHub advanced tobb1a38a (G1b.3 merge). Carry delivered af–am with only
+CHANGELOG context reconciliation, preserve all upstream changes including
+buffer-cache/aspace/GUI. No GUI/MM edits, commit or push.
+Exact vfs_readdir extracted to vfs_readdir_path.h included at original site.
+Acquire bounded mount-set guard BEFORE resolver, retain through permissions,
+driver count/result, append_mount_dirents and every normal error unwind.
+NULL output EFAULT then nonpositive max EINVAL remain BEFORE guard/lookup.
+Missing path/permission/non-dir/missing callback error priority preserved in
+quiet state; admission errors now may precede lookup errors. NULL vnode ops
+now ENOSYS rather than dereference. No output rollback/atomic copy guarantee.
+
+Append INTERNAL optional vfs_ops.readdir_held, AuraFS wires existing private
+body; public .readdir remains independently admitted. Dispatcher requires
+acquired ops-set membership, not gate-bit ownership. Unpaired held hook fails
+and unwinds before lookup (also for other mount-guard users). Trusted LIVE
+context, not authorization/stale pointer/epoch authentication. Kernel ops
+layout grows: rebuild consumers; no disk/userspace ABI/format change.
+Conservative global scan may EBUSY unrelated/reentrant paths; boot-stable/
+quiescent mount table assumed, no fairness/latency/speed claim.
+
+Host32 forced pauses exact VFS+actual AuraFS driver/backend/name-copy with
+MODELED resolver/permission/mount-append seams: legacy/v2 pinned/no-owner x
+lookup/permission/metadata success-error/name pre-post copy/append pre-post.
+Gate alone excludes remount; competing calls refuse before lookup, preserve
+buffer/cache/IO/fingerprint. Dispatch/legacy/errors/pair unwind and baseline
+am +5 controls. Guest actual missing readdir->retry and root appended data
+mount receipts. Evidence `docs/measurements/aurafs-m6an-path-readdir-2026-11-24.md`.
+
+Validation:21 FS unit +21 ASan/UBSan, M5, ISO, QEMU31/19/38/9 PASS.
+Production vfs.c+btrfs.c freestanding compile8/8 x64/i386/RV64/A64, not non-x64
+runtime proof. Full test-unit exits2 at two clean-upstream build failures
+page_cache/mprotect; upstream vma test fixed, NOT excluded. Excluding ONLY
+those2 executes remaining binaries/initial shell gates then stops at upstream
+width72/69. Residue baseline2/live4 drift also reproduced clean-upstream.
+Ratchets/MM/GUI untouched. Plan+8selftests/registry/diff PASS; no full-unit PASS.
+
+This closes am's VFS readdir interval for COVERED operations, not raw namespace
+or FD/OFD/registry synchronization. Swallowed tree-read error/partial success/
+size0 and in-place partial publication RETAINED, explicitly NOT fail-closed
+enumeration/record validation/fsck. Raw attrs/namespace/other lookup, concurrent
+unlink/close/reuse, complete VFS/OFD/ports/background/shared-scratch ownership
+open. SAME M6, WEAK/reclaim OFF, no auth/EXACT/reuse/GC/phase closure.
+
+## [FSMODERN M6am — public AuraFS readdir admission] 2026-11-24
+
+GitHub91d1b96 rechecked unchanged; carry af–al, no GUI/MM/arch edits.
+Public btrfs_ops.readdir now acquires existing exclusive lease BEFORE any
+vnode/fs_data dereference; private body enumerates and copies entries, wrapper
+releases on every normal return. Busy returns EBUSY before argument inspection,
+metadata/cache/device IO or output writes, including invalid parameters. No
+writer-bit ownership shortcut or recursive lease. No new ops/disk/userspace
+ABI/format change, held body private (NOT yet wired as VFS held callback).
+
+Valid-directory zero/negative max still returns0 untouched; quiet NULL vnode/
+positive-cap NULL output now always -1 (was0 for empty dir, possible crash
+for populated). Cap<=0 now returns without metadata IO (same0 result). Other invalid vnode/
+non-directory errors preserved. Count/order/name/type/inode/size/cap semantics
+and partial in-place dirent publication retained. IMPORTANT: tree_visit_node
+currently swallows blk_read failure as0; readdir ignores traversal status and
+inode-size read failure leaves size0. This step PRESERVES and EXPOSES that
+legacy success/partial/empty behavior; it is NOT fail-closed enumeration, no
+IO-error propagation/dir-record bounds/fsck/atomic output claim. Separate debt.
+
+Host24 actual driver pauses: legacy/v2 x pinned/no-owner x metadata success/
+error, pre/post name copy, final before-release success/error. Real driver/
+backend/cache/copy, forwarding release seam, no modeled traversal. Gate alone
+excludes remount, busy sentinel/output/cache/IO/fingerprint preserved; normal
+legacy swallowed-read-error releases and retry works. Empty/cap/invalid/direct
+open-lease contention and quiet remount checked. Baseline al +5 controls.
+Actual guest opendir name/type/inode and fresh empty-after-unlink receipts.
+Evidence `docs/measurements/aurafs-m6am-readdir-admission-2026-11-24.md`.
+
+Validation:20 FS unit +20 ASan/UBSan, M5, ISO, QEMU31/19/36/9 PASS.
+Production btrfs.c freestanding compile4/4 x64/i386/RV64/A64, not non-x64
+runtime proof. Full test-unit exits2 at same3 clean-upstream build failures
+vma/page_cache/mprotect; excluding ONLY those3 executes remaining binaries/
+initial shell gates then stops at inherited width71/69. Residue baseline2/live4
+also reproduced clean-upstream. Ratchets/MM/GUI untouched. Plan+8selftests/
+registry/diff PASS; no full-unit PASS claim.
+
+Driver interval ONLY: VFS readdir lookup/permissions and append_mount_dirents
+remain outside guard. Raw namespace/attrs, registry/OFD concurrent unlink/close/
+reuse, full VFS/OFD/ports/background/shared-scratch lifetimes open. Raw mutation
+still needs external serialization. SAME M6, WEAK/reclaim OFF, no fairness/
+speed/auth/EXACT/retirement/reuse/GC/phase closure. No commit/push.
+
+## [FSMODERN M6al — readlink filesystem lease] 2026-11-24
+
+GitHub91d1b96 rechecked unchanged; carry af–ak without GUI/MM/arch edits.
+Exact vfs_readlink body extracted to vfs_readlink_guard.h at original symlink.c
+site, renamed private body; byte-identical otherwise. Public wrapper validates
+NULL path/output EFAULT then zero size EINVAL BEFORE admission (old priority),
+acquires existing bounded mount-set guard before registry OR /proc/self/fd
+OFD-path lookup, retains through byte copy/timestamp and all normal errors.
+No nested guard/hook/new ops layout/disk/userspace ABI/format change beyond
+prerequisites. All kernel architecture object dependencies include new header.
+
+Preserve anonymous/missing/invalid proc FD EINVAL, parser limits/leading zeros,
+registry EINVAL and nofollow semantics, prefix truncation and NO terminating
+NUL, access stamp only on successful registry branch (not proc FD). Admission
+BUSY/malformed-hook may now precede missing path/fd; NULL/zero validation still
+wins. Conservative global scan can BUSY unrelated/reentrant readlink; boot-
+stable/quiescent mount registration, no speed/fairness/latency claim.
+
+Host32 forced pauses: legacy/v2 x pinned/no-owner x registry lookup/pre-post
+copy/pre-post timestamp or proc-FD lookup/pre-post copy. EXACT production body/
+wrapper/copy, real AuraFS guard/cache/device; registry/FD-path/mount/clock seams
+MODELED, no fabricated registry/OFD ownership claim. Guard alone excludes
+remount, busy lookup/output/cache/IO/state preserved, readlink itself does ZERO
+backend IO, errors/short copy/default parsing/unwind. Baseline ak +5 controls.
+Guest missing->retry, short copy/no NUL, actual proc-FD dup alias path and dangling
+target receipts. Evidence `docs/measurements/aurafs-m6al-readlink-2026-11-24.md`.
+
+Validation:19 FS unit +19 ASan/UBSan, M5, ISO, QEMU31/19/34/9 PASS.
+Production vfs.c+symlink.c freestanding compile8/8 x64/i386/RV64/A64 (not
+non-x64 runtime proof). Full test-unit exits2 at same3 clean-upstream build
+failures vma/page_cache/mprotect; excluding ONLY those3 executes remaining
+binaries/initial shell gates then stops at inherited width71/69. Residue
+baseline2/live4 drift also reproduced clean-upstream. Ratchets/MM/GUI untouched.
+Plan+8selftests/registry/diff PASS; no full-unit PASS claim.
+
+This is filesystem lease ONLY, not registry or FD/OFD synchronization: raw
+create/unlink/free and concurrent close/reuse can still race. Raw namespace/
+attrs/lookup/readdir, full VFS/OFD/ports/background/shared-scratch ownership
+remain open. Copy NOT atomic, no output rollback guarantee for concurrent
+caller misuse. SAME M6, WEAK/reclaim OFF; no fsck/auth/EXACT/reuse/GC/phase
+closure. CHANGELOG maintained, no commit/push.
+
+## [FSMODERN M6ak — lstat filesystem lease across registry and fallback] 2026-11-24
+
+GitHub91d1b96 rechecked unchanged, carry af–aj; upstream GUIMODERN intact.
+Acquire mount-set guard BEFORE vfs_lstat's initial symlink registry query,
+retain through link result/callback or ordinary path fallback and error return.
+Split exact path-stat implementation into INTERNAL vfs_stat_in_guard (no
+acquire/release) + same public admitted wrapper, so lstat fallback neither
+recursively EBUSYs nor drops guard between registry miss and resolver. Shared
+internal header documents caller-owned LIVE context; not public ABI/auth.
+
+Extract exact lstat/helper into vfs_lstat_guard.h at original symlink.c site.
+Registered link retains callback-negative->EIO/nonnegative->0, NULL-ops default
+fields, nofollow semantics, staged default copy. Non-link fallback retains
+path-stat errno/positive-return semantics and held dispatch. NULL output now
+returns EFAULT BEFORE registry query (previously queried then EFAULT); quiet
+result unchanged. Admission errors may precede missing path; global scan may
+BUSY unrelated/reentrant lstat. Existing path stat/fstat behavior retained.
+No new ops/disk/userspace ABI change beyond prerequisites; rebuild dependencies
+cover new internal/production headers for all kernel architecture variants.
+
+Host34 forced pauses with exact lstat+path-stat production functions, MODELED
+registry/resolver/mount seams, real AuraFS/cache/backend/copy. Initial registry,
+resolver, metadata success/error, driver/default copy; legacy/v2 pinned/no-owner;
+registered-link default path must never invoke resolver. Busy zero new lookup/
+extra IO/state/output changes, no-owner remount refusal, errors/unwind, legacy/
+held/default callback routes. Baseline aj +5 controls fail intended assertions.
+Guest adds missing lstat->retry, registry symlink vs followed stat, dangling
+symlink identity/cleanup. Evidence:
+`docs/measurements/aurafs-m6ak-lstat-2026-11-24.md`.
+
+Validation:18 FS unit +18 ASan/UBSan, M5, ISO, QEMU31/19/30/9 PASS.
+Production vfs.c+symlink.c freestanding compile8/8 (x64/i386/RV64/A64), not
+non-x64 runtime proof. Full test-unit exits2 at same3 clean-upstream build
+failures (vma/page_cache/mprotect). Excluding ONLY those3 executes remaining
+binaries/initial shell gates then stops at upstream width71/69; residue baseline
+2/live4 drift also reproduced clean-upstream. Ratchets/MM/GUI untouched.
+Plan+8selftests/registry/diff PASS; no full-unit PASS claim.
+
+This is ONLY filesystem lease around lstat, NOT symlink-registry lock/refcount:
+raw vfs_unlink_symlink/free/create do not use it and can still race. Not proof
+of concurrent unlink/close/reuse safety. Raw namespace/attrs/readlink/readdir,
+FD/OFD/ports/background/shared-scratch ownership open. No atomic memcpy/output
+rollback for arbitrary legacy callback; no full stat-family/fsck/auth/EXACT/
+reuse/GC/speed/M6 closure. SAME phase, WEAK/reclaim OFF. No GUI edits/commit/push.
+
+## [FSMODERN M6aj — FD-stat prelookup admission] 2026-11-24
+
+GitHub advanced to91d1b96 (GUIMODERN merge). Rebase delivered af–ai FS series
+onto it, preserving upstream changes and BOTH changelog sections; no GUI edit,
+commit or push. Exact production vfs_fstat now in vfs_fstat_guard.h, included
+at original symlink.c site, with global paired mount-set admission BEFORE
+vfs_get_vnode and through held/public/default result/error unwind. AuraFS uses
+ai stat_held rather than recursively calling public .stat under writer lease.
+No new vfs_ops layout/disk/userspace ABI change beyond prerequisites.
+
+NULL output keeps EFAULT-before-lookup priority. Quiet invalid FD keeps EBADF
+and releases guard. New intentional contention precedence: admission BUSY (or
+malformed hooks) can precede invalid-FD EBADF; guard cannot safely inspect FD
+vnode first. Preserve historical fstat callback mapping: every negative ->EIO,
+nonnegative ->0 (unlike path stat); mount-admission errors returned as-is.
+NULL ops retains vnode-field default, staged under guard, fields unchanged.
+Legacy callback output on error not rolled back; memcpy not atomic publication.
+
+Host exact-function24pauses legacy/v2 pinned/no-owner at modeled FD lookup,
+actual driver metadata success/error, driver/default pre/post result copy.
+Guard-alone remount refusal, busy zero lookup/extra IO/state/output mutation,
+callback routing/normalization/error/default/malformed hooks and quiet retry.
+Baseline ai +5 controls intentionally fail. Guest adds invalid FD->real fstat
+retry and root-filesystem descriptor receipts; existing unlink/dup/fork/hardlink
+stat checks retained. Evidence `docs/measurements/aurafs-m6aj-fstat-2026-11-24.md`.
+
+Validation:17 FS unit +17 ASan/UBSan, M5, ISO, QEMU31/19/27/9 PASS.
+Full test-unit BLOCKED by3 build failures reproducible on clean91d1b96 (vma,
+page_cache,mprotect). Excluding ONLY those3 runs remaining binaries/early shell
+gates successfully, then stops at upstream width71/69 ratchet. Residue ratchet
+also inherited red (GUIMODERN baseline2/live4); clean upstream reproduced both,
+no GUI/MM/ledger/ratchet edits. Plan/8selftests/registry/diff PASS; no full-unit
+PASS claim. Details/log provenance in evidence.
+
+This covers filesystem lease around fstat, NOT FD-table/OFD synchronization,
+concurrent close/reuse safety or pointer authentication. Conservative global
+scan may BUSY unrelated FD, boot-stable/quiescent mounts only. Initial lstat/
+symlink registry, raw namespace/attrs/readdir and complete VFS/OFD/ports/
+background/shared-scratch lifetime still open. SAME M6, WEAK/reclaim OFF, no
+full stat-family/fsck/EXACT/reuse/GC/speed/phase closure.
+
+## [G1b.1 & G1b.2 — GUIMODERN address_space ownership] (2026-11-29)
+
+### Changed
+- Centralized user address-space reference ownership in `address_space_t`; removed the duplicate PML4-keyed `aspace_get/put/refs` reference table and routed address-space lifetime through object references.
+- Moved VMA-list metadata, its lock and the mmap allocation cursor from TCB-owned state into `address_space_t`, so threads sharing an address space also share one VMA metadata/allocator owner.
+- Kept `TCB::pml4_phys` temporarily as a non-owning compatibility mirror for scheduler/procfs consumers; removing it belongs to G1b.3.
+- Split G1b into G1b.1–G1b.6 so address-space lifecycle, VMA ownership, scheduler migration, coherent fork snapshots, SysV SHM attachment ownership and exec/reaper closure have separate review gates.
+- Expanded the existing `test_aspace.c` instead of creating a separate test target. The test now covers address-space reference accounting/diagnostics and the VMA-list, lock and mmap-cursor ownership/aliasing model.
+
+### Validation
+- `./build/test_aspace` builds and runs successfully: **9/9 tests passed, 0 failed** (2026-11-29).
+- The host test validates caller-owned address-space object initialization, reference transitions, put snapshots/diagnostics, independent per-address-space metadata, shared metadata through a common `CLONE_VM` address-space pointer, and independent metadata for separate address spaces.
+- The host test intentionally uses stack-owned VMA records and `address_space_put()`; it does not exercise slab-backed VMA operations, the runtime `address_space_release()` destructor, actual mmap syscalls, SMP scheduling/locking, page-table teardown or QEMU process-lifecycle behavior.
+- The x86_64 kernel build and targeted G1a tests pass as previously recorded. The broader suite's unrelated FS-stage failure remains tracked separately and is not attributed to G1a/G1b without dependency evidence.
+
+### Follow-up
+- Continue with G1b.3–G1b.6: scheduler/PML4 migration, consistent fork snapshot, SysV SHM attachment ownership, and complete exec/reaper/VM edge-case closure.
+- Add kernel-level regression coverage for actual VMA operations and mmap/munmap/mprotect paths, and verify address-space teardown and TLB invalidation under SMP/QEMU before declaring the overall G1b phase complete.
+
+## [FSMODERN M6ai — VFS path-stat prelookup guard and held dispatch] 2026-11-24
+
+GitHub HEAD69e6cd4 rechecked unchanged; continue af–ah. No commit/push or GUI
+edits. Close ah's specifically disclosed VFS path-stat lookup-to-driver gap:
+acquire bounded mount-set guard BEFORE resolve_path, retain through dispatch,
+legacy/default result copy and normal error return. NULL output still EFAULT
+BEFORE guard/lookup, preserving priority. Missing path/error always unwinds.
+Exact production vfs_stat extracted to vfs_stat_path.h at original vfs.c site;
+all kernel object architecture variants depend on new header for rebuild.
+
+Append optional INTERNAL vfs_ops.stat_held. AuraFS registers private stat body;
+public .stat remains independently admitted. vfs_stat_admitted requires target
+ops in exact acquired guard set before held call, otherwise EINVAL (no gate-bit
+ownership shortcut). Held hook without BOTH open hooks refuses/unwinds during
+scan. Context TRUSTED until wrapper end, not authentication/epoch/stale-pointer
+protection. Nonhook public callbacks/error normalization unchanged; no-stat
+vnode-field fallback keeps field/default values under lease, staged copy.
+NULL vnode ops now EINVAL rather than dereference. Kernel type layout grows:
+rebuild consumers; no disk/userspace ABI/format/permission-policy change.
+
+Host24 exact-function pauses: legacy/v2 x pinned/no-owner x lookup/metadata
+success-error/pre-copy/post-copy, plus unhooked-target default-copy pauses.
+Resolver/mount/error seams MODELED, actual guard/stat/cache/backend/copy.
+Busy path refuses before lookup and preserves output/cache/IO/known state;
+no-owner gate alone excludes remount. Dispatch fake covers acquired-set/null/
+foreign/ended guard, malformed-pair unwind, alias dedup, missing path, NULL ops,
+legacy -1/positive/zero and default mode/uid/gid/times. Baseline ah +5 controls
+fail intended assertions. Actual guest STAT success lanes retained; new missing
+path->retry and unrelated root filesystem receipts. Regression evidence:
+`docs/measurements/aurafs-m6ai-path-stat-2026-11-24.md`.
+
+This closes only VFS path-stat interval among COVERED operations. Cached
+fstat/default helpers outside vfs_stat, initial symlink/lstat registry paths,
+raw namespace/attrs/lookup/readdir and full VFS/OFD/ports/background/scratch
+ownership remain open. Unhooked driver error may still modify output (old
+contract); memcpy is NOT atomic publication. Conservative global mount scan
+can EBUSY unrelated/reentrant stat. Boot-stable/quiescent mounts only. No full
+stat-family/fsck/auth/EXACT/retirement/reuse/GC/speed/phase closure. SAME phase,
+M6 IN PROGRESS, WEAK/reclaim OFF.
+
+## [FSMODERN M6ah — public driver stat admission and staged output] 2026-11-24
+
+GitHub rechecked HEAD69e6cd4 unchanged; continue delivered af+ag, no commit/
+push, upstream GUI unchanged. Public AuraFS .stat takes exclusive admission
+BEFORE vnode/output validation through metadata lookup and successful result
+copy; all normal returns release. Busy EBUSY precedes output/cache/device
+access. NULL arguments/fs_data now fail safely. Compute result locally, copy
+only after lookup succeeds: negative normal return leaves caller output alone.
+Validate exact64-byte inode record locally (65-byte capped lookup distinguishes
+oversize); short/long records must not decode uninitialized/truncated fields.
+Other inode_get consumers are NOT rewritten; no general malformed-metadata proof.
+No ops/syscall/on-disk ABI change. Not an atomic memcpy/storage-publication or
+concurrent caller-buffer ownership guarantee.
+
+16 forced host pauses: legacy/v2 x pinned/no-owner x metadata success/error,
+pre-output-copy and post-output-copy. Actual stat/cache/backend and forwarding
+memcpy seam (not a modeled stat body). Competing stat/lifecycle/read/write/
+truncate/sync/snapshot/audit refusal preserves busy output/tokens/known state/
+cache counters and zero EXTRA IO. Gate alone excludes remount with no vnode/
+snapshot owner. Quiet retry, directory and remount, NULL/missing/short/long
+inode failures. Saved ag baseline +5 mutants fail intended assertions (gate
+bypass/early release/pre-copy drop/output clear/record-size validation).
+
+Actual guest SYS_STAT file+directory receipts and sequential public-stat busy
+seam added; no forced guest SMP race claim. Evidence with regressions:
+`docs/measurements/aurafs-m6ah-stat-admission-2026-11-24.md`.
+
+DRIVER INTERVAL ONLY: VFS path stat lookup-to-call borrowed-vnode gap, cached
+fstat/default/symlink stat paths, raw namespace/attributes/lookup/readdir and
+complete VFS/OFD/ports/background/shared-scratch lifetimes STILL open. No
+held-stat callback or recursive ownership shortcut added. Invoking public
+stat under an existing lease deliberately EBUSY. Not full stat-family closure,
+metadata fsck/auth/transactional persistence/EXACT/reclaim/speed/phase closure.
+SAME phase, M6 IN PROGRESS, WEAK/reclaim OFF.
+
+## [FSMODERN M6ag — read/snapshot extent error is not a hole] 2026-11-24
+
+GitHub rechecked HEAD69e6cd4 unchanged; continue on delivered M6af. No commit/
+push, no GUI edits. Standalone af+ag cumulative on clean69e6cd4 OR ag-only on
+already-applied af; compressed xz delivery. M6u–M6ae already upstream.
+
+Reuse af exact extent_find_at in common btrfs_read_at for both public live and
+snapshot reads. Only successful metadata descent with absent key produces
+zeros. Metadata IO/invalid extent record now fails instead of fabricating a
+successful zero-filled read. Snapshot uses captured root, never live fallback.
+Move helper definition before read; writer implementation unchanged. Old
+statusless extent_get locator remains self-test/inspection ONLY, not file data
+path. No on-disk/syscall/callback layout change, no new allocation or scan.
+
+Preserve existing negative-return convention on admitted failure: earlier
+chunks may already be copied into caller buffer; no buffer rollback/short-read
+success promise. Unfailed genuine holes, EOF/zero/count clamp preserved. Busy
+still precedes vnode/token/buffer access under existing admission intervals.
+Namespace lookup errors can still be mapped to not-found separately; this is
+not universal read/path error propagation, full fsck or adversarial metadata
+safety proof. No persistent atomicity/EXACT/repair/reuse/format migration claim.
+
+Host18 shapes/132 checked failures across legacy/v2 live/snapshot: exhaustive
+cache-read API positions, dense/genuine-hole data, partial prefix sentinel,
+short/long/invalid-length/zero-LBA records, captured-root isolation, real backend
+read failure on distinct multileaf extent leaf after valid inode/path lookup,
+retry/remount. Baseline af and4 controls fail intended assertions. First prefix
+fixture wrongly assumed one metadata read per lookup; root+leaf disproved it.
+Calibrate actual inode/extent/path read counts before forcing next lookup fault.
+Also correct af targeted overwrite fault: read#2 had hit inode leaf, not extent;
+new target follows complete measured inode descent. Af exhaustive sweeps were
+separate and remain valid. Corrected fixtures pass; production semantics were
+not modified to accommodate timing. Evidence:
+`docs/measurements/aurafs-m6ag-read-extent-2026-11-24.md`.
+
+SAME lifecycle phase, M6 IN PROGRESS, WEAK/reclaim OFF. Raw namespace/attrs/
+other lookup/stat/readdir and full pointer/OFD/port/background/shared-scratch
+ownership still open. No all-operation/reclaim/speed/phase-closure claim.
+
+## [FSMODERN M6af — sparse-write normalization of pre-fix hidden tails] 2026-11-24
+
+GitHub advanced to `69e6cd4` (M6u–M6ae update). All40 imported files compared
+byte-for-byte against delivered M6u–M6ae on9e09e6b: exact match. Continue
+DIRECTLY on new HEAD, do NOT reapply old cumulative. GUI preserved; no commit/
+push. New deliverable is standalone af patch for clean69e6cd4, compressed xz.
+
+Close ae's explicitly remaining WRITE gap: when pos>inode EOF and count>0,
+reuse checked CoW truncate preparation at old EOF on PRIVATE root, without
+changing inode size or reacquiring admission. Normalizes partial tail in an
+UNTOUCHED EOF block and drops stale whole extents, not just destination data.
+Then write reads extents from that PRIVATE root, stages its own edits+inode
+and publishes once on success. No mount-time sweep/automatic volume migration.
+Normal overwrite/append pos<=EOF does not invoke the heap walk. Sparse writes
+now have checked-walk OOM/limits/metadata-scan/CoW allocation overhead; no speed
+claim. Cursor/cache/media may change on admitted failure; no rollback/reuse.
+
+Writer-only exact extent lookup separates missing key from metadata IO/error:
+hole is zero only after successful descent; malformed extent record refuses.
+An extent-lookup failure must not silently zero an existing valid prefix.
+Read/snapshot extent_get's historical error-as-hole remains SEPARATE open gap;
+not rewritten or certified in this step. No new disk/userspace/ops ABI.
+
+Host14 shapes and88 checked failures across legacy/v2: seeded pre-fix inode-
+only shrink, same-block/untouched-EOF/cross-block/stale-whole-extent/aligned/
+zeroEOF/batched edits, old physical CoW bytes and snapshot prefix preserved,
+zero gap/live payload/remount. Fault sweep28 cache-read+13 cache-write each
+format plus OOM/ENOSPC and targeted overwrite extent-read failure each.
+Faults are cache API seams, not power failure. BASELINE69e6cd4 plus4 mutants
+all fail intended assertions (no preparation/same-block-only/live source/
+error-as-hole). Actual guest same-block and later-block sparse writes verify
+ALL gap bytes, alongside inherited truncate zero-fill and lifecycle receipts.
+Validation: `docs/measurements/aurafs-m6af-write-gap-2026-11-24.md`.
+
+SAME phase, M6 IN PROGRESS, WEAK/reclaim OFF. Covered-operation admission only;
+raw namespace/attributes/other lookups/stat/readdir and complete OFD/ports/
+background/scratch lifetimes open. Read/snapshot extent lookup error propagation
+still open. Not full fsck/auth, arbitrary corruption/IO recovery, transactionally
+persistent write/EXACT, GC/reuse/format migration/speed or phase-closure claim.
+
 ## [FSMODERN M6ae — CoW truncate tail and checked private-root publication] 2026-11-24
 
 GitHub HEAD rechecked `9e09e6b`, unchanged. Restore clean checkout with saved

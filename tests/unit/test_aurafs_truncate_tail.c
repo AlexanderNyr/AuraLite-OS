@@ -129,6 +129,7 @@ static void late_tree_read_error(int dual) {
     fault_cases++;
 }
 
+#ifndef AURAFS_TAIL_FIXTURE_ONLY
 int main(void) {
     const struct blkdev_ops ops = { .read = rd, .write = wr, .sector_count = capacity, .flush = device_flush };
     assert(blkdev_register("aurafs-truncate-tail", &ops, NULL, 512) == 0);
@@ -147,3 +148,5 @@ int main(void) {
     printf("AuraFS M6ae: PASS (%u shapes, %u injected failures; legacy/v2 CoW tail zeros, old/cut snapshots, sparse/aligned/multileaf/remount, no live publication on checked errors)\n", cases, fault_cases);
     return 0;
 }
+
+#endif

@@ -4,8 +4,9 @@
 #include <stdatomic.h> /* tcc supplies __ATOMIC_* and _n spellings here */
 
 /* Reader primitive retained; AuraFS public open/init/snapshot/audit/sync/read/write
- * now all use exclusive admission (including public truncate). Not an all-operation mutex,
- * fairness primitive, authorization boundary or complete FS operation gate.
+ * now all use exclusive admission (including public truncate/stat/readdir).
+ * Not an all-operation mutex, fairness primitive, authorization boundary or
+ * complete FS operation gate.
  * BSS initialized, never reset with bm. No spin waiting over device I/O. */
 #define AURAFS_ADMISSION_WRITER 0x80000000U
 #define AURAFS_ADMISSION_READERS 0x7fffffffU

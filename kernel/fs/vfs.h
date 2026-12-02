@@ -239,6 +239,16 @@ struct vfs_ops {
      * direct driver truncate uses .truncate instead. Trusted kernel contract, not
      * caller authentication or a stale-vnode/epoch validity check. */
     int (*truncate_open)(struct vnode *vn, uint64_t new_size);
+
+    /* Optional path-stat callback ONLY under this ops' acquired lifecycle
+     * lease. Do not enter/leave recursively. VFS checks exact acquired ops
+     * membership; trusted kernel context, not authorization or epoch proof.
+     * Public driver .stat remains independently admitted. */
+    int (*stat_held)(struct vnode *vn, struct vfs_stat *out);
+
+    /* INTERNAL: only under this ops' acquired mount-set lease; public driver
+     * .readdir remains independently admitted. No recursive enter/leave. */
+    int (*readdir_held)(struct vnode *vn, struct vfs_dirent *out, int max);
 };
 
 /* A virtual inode. */

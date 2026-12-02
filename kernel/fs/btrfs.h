@@ -51,8 +51,11 @@ int  btrfs_self_test(void);
  * Paths are filesystem-relative. Fields are opaque; no authorization boundary
  * against malicious kernel callers. Snapshot API calls exclude each other,
  * init and VFS-open handoff. Caller STILL serializes with all OTHER operations
- * (namespace/attributes/lookup, port paths). Driver read/write/truncate take
+ * (namespace/attributes/lookup, port paths). Driver read/write/truncate/stat take
  * admission, as do audit/checkpoint sync. No all-operation scratch proof.
+ * Read data extent lookup distinguishes a real hole from metadata IO/record
+ * error. On admitted read failure earlier chunks may already be copied into
+ * caller buffer despite negative return; no output rollback guarantee.
  * All four API calls return -EBUSY if admission conflicts, before touching
  * input/output/registry/cache/device. Retry later; no waiting/fairness promise.
  * Caller owns token/output storage: no concurrent mutation of the same bytes

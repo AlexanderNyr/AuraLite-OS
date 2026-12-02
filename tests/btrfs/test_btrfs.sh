@@ -146,4 +146,5 @@ il_assert_count "$LOG1" '\[btrfs\] PASS: busy file read preserves output before 
 il_assert_count "$LOG1" '\[btrfs\] PASS: busy file write preserves root/cursor before vnode access' 2 'both self-tests exercise fail-closed file write admission'
 il_assert_count "$LOG1" '\[btrfs\] PASS: second open admission refuses before lookup, quiet retry works' 2 'both self-tests exercise exclusive open admission'
 il_assert_count "$LOG1" '\[btrfs\] PASS: direct truncate refuses under open lease before vnode access' 2 'both self-tests exercise direct truncate admission'
+il_assert_count "$LOG1" '\[btrfs\] PASS: stat refuses under open lease before vnode/output access' 2 'both self-tests exercise public stat admission'
 il_summary

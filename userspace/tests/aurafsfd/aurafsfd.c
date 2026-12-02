@@ -1,6 +1,7 @@
 /* M6k: actual userspace FD/OFD lifecycle on AuraFS, not driver test pins. */
 #include <unistd.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
@@ -22,6 +23,18 @@ static int payload(int fd, const char *value) {
     char bytes[16]; size_t n = strlen(value);
     return lseek(fd, 0, SEEK_SET) == 0 && read(fd, bytes, sizeof(bytes)) == (ssize_t)n &&
            !memcmp(bytes, value, n);
+}
+
+static int zero_range(int fd, uint64_t start, uint64_t count) {
+    char bytes[256];
+    if (lseek(fd, (off_t)start, SEEK_SET) != (off_t)start) return 0;
+    while (count) {
+        size_t n = count > sizeof(bytes) ? sizeof(bytes) : (size_t)count;
+        if (read(fd, bytes, n) != (ssize_t)n) return 0;
+        for (size_t i = 0; i < n; i++) if (bytes[i]) return 0;
+        count -= n;
+    }
+    return 1;
 }
 
 int main(void) {
@@ -99,10 +112,109 @@ int main(void) {
     /* M6ae: restore the exact shrink/grow assertion that failed in M6ad. */
     char expanded[5] = {1, 1, 1, 1, 1};
     CHECK("path truncate zero extension", truncate("/data/m6ac-trunc", 5) == 0 && lseek(fresh, 0, SEEK_SET) == 0 && read(fresh, expanded, 5) == 5 && !memcmp(expanded, "AF\0\0\0", 5));
+    /* M6af: actual sparse writes in a normal file; compatibility with
+     * pre-fix hidden tails is independently seeded in the host test. */
+    char sparse[9];
+    CHECK("sparse write same block", lseek(fresh, 8, SEEK_SET) == 8 && write(fresh, "Z", 1) == 1 && lseek(fresh, 0, SEEK_SET) == 0 && read(fresh, sparse, 9) == 9 && !memcmp(sparse, "AF\0\0\0\0\0\0Z", 9));
+    char final_byte = 0;
+    CHECK("sparse write later block", lseek(fresh, 8193, SEEK_SET) == 8193 && write(fresh, "Q", 1) == 1 && zero_range(fresh, 9, 8193 - 9) && read(fresh, &final_byte, 1) == 1 && final_byte == 'Q');
     errno = 0;
     CHECK("path truncate missing unwind", truncate("/data/m6ad-missing", 0) < 0 && errno == ENOENT);
     CHECK("path truncate empty", truncate("/data/m6ac-trunc", 0) == 0 && payload(fresh, "") && close(fresh) == 0); fresh = -1;
+    /* M6aj: invalid-FD path unwinds before an actual held driver retry. */
+    fresh = open("/data/m6ac-trunc", O_RDONLY);
+    CHECK("fd stat invalid retry", fresh >= 0 && fstat(-1, &st) < 0 && errno == EBADF &&
+          fstat(fresh, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0 && close(fresh) == 0); fresh = -1;
+    {
+        int root = open("/", O_RDONLY);
+        int ok = root >= 0 && fstat(root, &st) == 0 && S_ISDIR(st.st_mode);
+        if (root >= 0 && close(root) != 0) ok = 0;
+        CHECK("fd stat root filesystem", ok);
+    }
+    /* M6ah: actual path stat reaches AuraFS .stat. */
+    CHECK("path stat regular file", stat("/data/m6ac-trunc", &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0);
+    CHECK("path stat directory", stat("/data", &st) == 0 && S_ISDIR(st.st_mode));
+    /* M6ai: missing path must release VFS lease before next real stat;
+     * an unrelated root filesystem must retain its public/default behavior. */
+    errno = 0;
+    CHECK("path stat missing retry", stat("/data/m6ai-missing", &st) < 0 && errno == ENOENT && stat("/data", &st) == 0 && S_ISDIR(st.st_mode));
+    CHECK("path stat root filesystem", stat("/", &st) == 0 && S_ISDIR(st.st_mode));
+    /* M6ak: non-link fallback must NOT recursively acquire stat guard. */
+    CHECK("lstat missing retry", lstat("/data/m6ak-missing", &st) < 0 && errno == ENOENT &&
+          lstat("/data/m6ac-trunc", &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0);
+    unlink("/tmp/m6ak-link");
+    CHECK("lstat registry link", symlink("/data/m6ac-trunc", "/tmp/m6ak-link") == 0 &&
+          lstat("/tmp/m6ak-link", &st) == 0 && S_ISLNK(st.st_mode) &&
+          st.st_size == strlen("/data/m6ac-trunc") &&
+          stat("/tmp/m6ak-link", &st) == 0 && S_ISREG(st.st_mode));
+    /* M6al: actual readlink result is byte-counted, never NUL-terminated. */
+    char linkbytes[64]; memset(linkbytes, 0xa5, sizeof(linkbytes));
+    CHECK("readlink missing retry", readlink("/tmp/m6al-missing", linkbytes, sizeof(linkbytes)) < 0 && errno == EINVAL &&
+          readlink("/tmp/m6ak-link", linkbytes, sizeof(linkbytes)) == (ssize_t)strlen("/data/m6ac-trunc") &&
+          !memcmp(linkbytes, "/data/m6ac-trunc", strlen("/data/m6ac-trunc")) &&
+          (unsigned char)linkbytes[strlen("/data/m6ac-trunc")] == 0xa5);
+    memset(linkbytes, 0xa5, sizeof(linkbytes));
+    CHECK("readlink short copy", readlink("/tmp/m6ak-link", linkbytes, 3) == 3 &&
+          !memcmp(linkbytes, "/da", 3) && (unsigned char)linkbytes[3] == 0xa5);
+    {
+        fresh = open("/data/m6ac-trunc", O_RDONLY);
+        alias = fresh >= 0 ? dup(fresh) : -1;
+        char procpath[64], aliaspath[64], aliasbytes[64];
+        snprintf(procpath, sizeof(procpath), "/proc/self/fd/%d", fresh);
+        snprintf(aliaspath, sizeof(aliaspath), "/proc/self/fd/%d", alias);
+        ssize_t n = readlink(procpath, linkbytes, sizeof(linkbytes));
+        int ok = fresh >= 0 && alias >= 0 && n == (ssize_t)strlen("/data/m6ac-trunc") &&
+            readlink(aliaspath, aliasbytes, sizeof(aliasbytes)) == n &&
+            !memcmp(linkbytes, "/data/m6ac-trunc", (size_t)n) && !memcmp(linkbytes, aliasbytes, (size_t)n);
+        if (alias >= 0 && close(alias) != 0) ok = 0;
+        if (fresh >= 0 && close(fresh) != 0) ok = 0;
+        alias = fresh = -1;
+        CHECK("readlink proc fd alias", ok);
+    }
+    CHECK("lstat dangling link", unlink("/tmp/m6ak-link") == 0 &&
+          symlink("/data/m6ak-missing", "/tmp/m6ak-link") == 0 &&
+          lstat("/tmp/m6ak-link", &st) == 0 && S_ISLNK(st.st_mode) &&
+          stat("/tmp/m6ak-link", &st) < 0 && errno == ENOENT &&
+          unlink("/tmp/m6ak-link") == 0);
+    unlink("/tmp/m6al-link");
+    CHECK("readlink dangling target", symlink("/data/m6al-absent", "/tmp/m6al-link") == 0 &&
+          readlink("/tmp/m6al-link", linkbytes, sizeof(linkbytes)) == (ssize_t)strlen("/data/m6al-absent") &&
+          !memcmp(linkbytes, "/data/m6al-absent", strlen("/data/m6al-absent")) && unlink("/tmp/m6al-link") == 0);
     CHECK("truncate fixture cleanup", unlink("/data/m6ac-trunc") == 0);
+    /* M6am: actual VFS -> admitted driver listing, not a cached rewind. */
+    unlink("/data/m6am-enum/entry"); rmdir("/data/m6am-enum");
+    CHECK("directory fixture", mkdir("/data/m6am-enum", 0755) == 0);
+    fresh = open("/data/m6am-enum/entry", O_CREAT | O_EXCL | O_RDWR, 0644);
+    CHECK("directory entry fixture", fresh >= 0 && write(fresh, "ENUM", 4) == 4 && fstat(fresh, &st) == 0 && close(fresh) == 0); fresh = -1;
+    {
+        DIR *d = opendir("/data/m6am-enum");
+        struct dirent *de = d ? readdir(d) : NULL;
+        int ok = de && !strcmp(de->d_name, "entry") && de->d_type == DT_REG && de->d_ino == st.st_inode && !readdir(d);
+        if (d && closedir(d) != 0) ok = 0;
+        CHECK("directory enumeration", ok);
+    }
+    {
+        char name[64];
+        /* Permission-independent missing lookup must unwind before retry. */
+        struct aura_dirent raw[2];
+        int ok = aura_readdir("/data/m6an-missing", raw, 2) < 0 && errno == ENOENT &&
+            aura_readdir("/data/m6am-enum", raw, 2) == 1 && !strcmp(raw[0].name, "entry");
+        DIR *root = opendir("/"); int found = 0;
+        if (root) {
+            struct dirent *de;
+            while ((de = readdir(root)) != NULL) { strncpy(name, de->d_name, sizeof(name)-1); name[sizeof(name)-1]=0; if (!strcmp(name,"data") && de->d_type==DT_DIR) found=1; }
+            if (closedir(root) != 0) found=0;
+        }
+        CHECK("directory path missing retry", ok);
+        CHECK("directory root mount append", found);
+    }
+    CHECK("directory entry cleanup", unlink("/data/m6am-enum/entry") == 0);
+    {
+        DIR *d = opendir("/data/m6am-enum");
+        int ok = d && !readdir(d);
+        if (d && closedir(d) != 0) ok = 0;
+        CHECK("directory empty retry", ok && rmdir("/data/m6am-enum") == 0);
+    }
     marker = open(MARKER, O_CREAT | O_EXCL | O_RDWR, 0644);
     CHECK("persist completion marker", marker >= 0 && write(marker, MARK, sizeof(MARK) - 1) == sizeof(MARK) - 1 && fsync(marker) == 0);
     CHECK("marker roundtrip", payload(marker, MARK));

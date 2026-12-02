@@ -1203,7 +1203,26 @@ static struct vnode *btrfs_create(void *fs_data, const char *path) {
     return vi ? &vi->vnode : NULL;
 }
 
-/* Locate the data extent for (ino, off).  Returns disk LBA or 0 if absent. */
+/* Exact lookup shared by read/snapshot/write: only successful metadata
+ * descent with a missing key is a hole. A failed read/record is an error. */
+static int extent_find_at(uint64_t root, uint64_t ino, uint64_t off, uint64_t *lba) {
+    uint64_t path[BTRFS_MAX_LEVELS]; int ci[BTRFS_MAX_LEVELS], depth;
+    if (!root || tree_descend(root, ino, BTRFS_ITYPE_EXTENT, off,
+                              path, ci, &depth, bscratch) != 0) return -1;
+    int n = leaf_nslots(bscratch);
+    if (n < 0 || n > MAX_LEAF_ITEMS) return -1;
+    int idx = leaf_find(bscratch, ino, BTRFS_ITYPE_EXTENT, off);
+    if (idx < 0) { *lba = 0; return 0; }
+    uint64_t o, f; uint32_t t, dd, ds;
+    leaf_get(bscratch, idx, &o, &t, &f, &dd, &ds);
+    if (ds != EXTENT_REC_SIZE || dd > BTRFS_CSUM_OFFSET ||
+        ds > BTRFS_CSUM_OFFSET - dd || r64(bscratch + dd + 8) != DATA_PAYLOAD ||
+        !r64(bscratch + dd)) return -1;
+    *lba = r64(bscratch + dd);
+    return 0;
+}
+/* Statusless locator for self-test/inspection ONLY. File data paths use
+ * extent_find_at so lookup errors cannot masquerade as sparse holes. */
 static uint64_t extent_get_at(uint64_t root, uint64_t ino, uint64_t off) {
     uint8_t rec[EXTENT_REC_SIZE];
     if (tree_lookup(root, ino, BTRFS_ITYPE_EXTENT, off,
@@ -1234,11 +1253,12 @@ static int64_t btrfs_read_at(uint64_t root, uint64_t ino, uint64_t pos,
         uint64_t abs = pos + done;
         uint64_t bstart = (abs / DATA_PAYLOAD) * DATA_PAYLOAD;
         uint32_t inblk = (uint32_t)(abs - bstart);
-        uint64_t lba = extent_get_at(root, ino, bstart);
+        uint64_t lba;
+        if (extent_find_at(root, ino, bstart, &lba) != 0) return -1;
         uint32_t chunk = DATA_PAYLOAD - inblk;
         if (chunk > count - done) chunk = (uint32_t)(count - done);
         if (lba) {
-            if (blk_read(lba, bdatabuf) != 0) return -1;  /* CRC verified here */
+            if (blk_read(lba, bdatabuf) != 0) return -1;  /* SHA-256 verified here */
             memcpy(out + done, bdatabuf + BTRFS_HDR_SIZE + inblk, chunk);
         } else {
             memset(out + done, 0, chunk);   /* hole */
@@ -1370,6 +1390,9 @@ int aurafs_snapshot_release(struct aurafs_snapshot *snapshot) {
     return rc;
 }
 
+static int write_prepare_gap(uint64_t root, uint64_t ino, uint64_t eof,
+                              uint64_t *private_root);
+
 static int64_t btrfs_write_held(struct vnode *vn, uint64_t pos, const void *buf, uint64_t count);
 /* Covers data/edit staging through live-root and size publication. Does NOT
  * guard other mutation hooks (truncate/namespace/attributes) or VFS offsets. */
@@ -1394,6 +1417,12 @@ static int64_t btrfs_write_held(struct vnode *vn, uint64_t pos, const void *buf,
     static struct tree_edit edits[AURAFS_EDIT_MAX];
     static uint8_t records[AURAFS_EDIT_MAX][INODE_REC_SIZE];
     uint64_t private_root = bm.tree_root_lba;
+    /* A pre-fix file may retain hidden bytes beyond EOF. Before a sparse
+     * write makes the gap visible, privately normalize it using the checked
+     * CoW truncate walk. Include an UNTOUCHED old EOF extent, not only write
+     * destination blocks. No mount-time sweep, no early live publication. */
+    if (pos > fsize && write_prepare_gap(private_root, v->objectid, fsize,
+                                          &private_root) != 0) return -1;
     int pending = 0;
     const uint8_t *in = (const uint8_t*)buf;
     uint64_t done = 0;
@@ -1406,7 +1435,9 @@ static int64_t btrfs_write_held(struct vnode *vn, uint64_t pos, const void *buf,
 
         /* CoW: build the new data block (base on existing if partial). */
         uint8_t *blk = bdatabuf;
-        uint64_t old_lba = extent_get(v->objectid, bstart);
+        uint64_t old_lba;
+        if (extent_find_at(private_root, v->objectid, bstart, &old_lba) != 0)
+            return -1;
         if (old_lba) {
             if (blk_read(old_lba, bdatabuf) != 0) return -1;
         } else {
@@ -1528,6 +1559,16 @@ out:
     return rc;
 }
 
+/* Reuse the checked tail/drop preparation without changing inode size or
+ * entering admission recursively. Caller owns its private-root context. */
+static int write_prepare_gap(uint64_t root, uint64_t ino, uint64_t eof,
+                              uint64_t *private_root) {
+    struct trunc_ctx tc = { eof, root };
+    if (trunc_walk(root, ino, &tc) != 0) return -1;
+    *private_root = tc.private_root;
+    return 0;
+}
+
 static int btrfs_truncate_held(struct vnode *vn, uint64_t new_size);
 static int btrfs_truncate(struct vnode *vn, uint64_t new_size) {
     if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -EBUSY;
@@ -1596,10 +1637,26 @@ static int count_dir_children(uint64_t o, uint32_t t, uint64_t off,
     return 0;
 }
 
+static int btrfs_readdir_held(struct vnode *vn, struct vfs_dirent *out, int max);
+/* Public driver interval. VFS readdir uses explicit held callback under
+ * prelookup mount-set guard; raw borrowed-pointer consumers remain caller-owned;
+ * no recursive ownership inferred from a writer bit. Raw namespace mutations
+ * still require external serialization. Enumeration errors remain legacy. */
 static int btrfs_readdir(struct vnode *vn, struct vfs_dirent *out, int max) {
+    if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -EBUSY;
+    int rc = btrfs_readdir_held(vn, out, max);
+    (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+    return rc;
+}
+static int btrfs_readdir_held(struct vnode *vn, struct vfs_dirent *out, int max) {
+    if (!vn) return -1;
     struct btrfs_vinfo *v = (struct btrfs_vinfo *)vn->fs_data;
     if (!v || !v->is_dir) return -1;
+    if (max <= 0) return 0; /* Preserve valid-directory zero/negative cap. */
+    if (!out) return -1;
     struct dir_enum e = { out, max, 0 };
+    /* Deliberately retain current traversal/error/partial-output behavior.
+     * This lease does NOT turn read failure into fail-closed enumeration. */
     tree_visit(bm.tree_root_lba, v->objectid, BTRFS_ITYPE_DIR, dir_emit, &e);
     return e.count;
 }
@@ -1762,22 +1819,40 @@ static int btrfs_settimes(struct vnode *vn, uint64_t atime, uint64_t mtime) {
     return 0;
 }
 
+static int btrfs_stat_held(struct vnode *vn, struct vfs_stat *st);
+/* Public driver interval. VFS path-stat uses explicit held dispatch under
+ * its prelookup guard; other borrowed-pointer/cached-fstat/namespace paths
+ * remain caller-owned. Never infer recursive ownership from the gate bit. */
 static int btrfs_stat(struct vnode *vn, struct vfs_stat *st) {
+    if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -EBUSY;
+    int rc = btrfs_stat_held(vn, st);
+    (void)aurafs_admission_end_exclusive(&aurafs_open_admission);
+    return rc;
+}
+static int btrfs_stat_held(struct vnode *vn, struct vfs_stat *st) {
+    if (!vn || !st) return -1;
     struct btrfs_vinfo *v = (struct btrfs_vinfo *)vn->fs_data;
-    memset(st, 0, sizeof(*st));
     if (!v) return -1;
-    uint8_t rec[INODE_REC_SIZE];
-    if (inode_get(v->objectid, rec) != 0) return -1;
-    st->type = v->is_dir ? VFS_TYPE_DIR : VFS_TYPE_FILE;
-    st->mode = (uint32_t)(r64(rec + 0) & 0xFFF);
-    st->uid = (uint32_t)r64(rec + 8);
-    st->gid = (uint32_t)r64(rec + 16);
-    st->size = r64(rec + 24);
-    st->nlink = (uint32_t)r64(rec + 32);
-    st->atime = r64(rec + 40);
-    st->mtime = r64(rec + 48);
-    st->ctime = r64(rec + 56);
-    st->inode = v->objectid;
+    /* One extra byte distinguishes oversized records even though tree_lookup
+     * clips to its output capacity. Never decode a short/uninitialized inode. */
+    uint8_t rec[INODE_REC_SIZE + 1]; uint32_t size = 0;
+    if (tree_lookup(bm.tree_root_lba, v->objectid, BTRFS_ITYPE_INODE, 0,
+                    rec, sizeof(rec), &size) != 0 || size != INODE_REC_SIZE)
+        return -1;
+    struct vfs_stat result = {0};
+    result.type = v->is_dir ? VFS_TYPE_DIR : VFS_TYPE_FILE;
+    result.mode = (uint32_t)(r64(rec + 0) & 0xFFF);
+    result.uid = (uint32_t)r64(rec + 8);
+    result.gid = (uint32_t)r64(rec + 16);
+    result.size = r64(rec + 24);
+    result.nlink = (uint32_t)r64(rec + 32);
+    result.atime = r64(rec + 40);
+    result.mtime = r64(rec + 48);
+    result.ctime = r64(rec + 56);
+    result.inode = v->objectid;
+    /* Publish only a complete successful result; admitted lookup failure
+     * does not clear caller output. Gate remains held through this copy. */
+    memcpy(st, &result, sizeof(result));
     return 0;
 }
 
@@ -1878,6 +1953,7 @@ const struct vfs_ops btrfs_ops = {
     .read     = btrfs_read,
     .write    = btrfs_write,
     .readdir  = btrfs_readdir,
+    .readdir_held = btrfs_readdir_held,
     .mkdir    = btrfs_mkdir,
     .unlink   = btrfs_unlink,
     .rmdir    = btrfs_rmdir,
@@ -1885,6 +1961,7 @@ const struct vfs_ops btrfs_ops = {
     .link     = btrfs_link,
     .settimes = btrfs_settimes,
     .stat     = btrfs_stat,
+    .stat_held = btrfs_stat_held,
     .truncate = btrfs_truncate,
     .truncate_open = btrfs_truncate_held,
     .sync     = btrfs_sync,
@@ -2634,6 +2711,18 @@ static int btrfs_test_truncate_admission(void) {
     return rc == -EBUSY && bm.tree_root_lba == root && bm.next_free_block == end ? 0 : -1;
 }
 
+/* Sequential guest receipt only; forced concurrent stat pauses are host tests. */
+static int btrfs_test_stat_admission(void) {
+    if (btrfs_ops.open_enter(NULL) != 0) return -1;
+    uint64_t root = bm.tree_root_lba, end = bm.next_free_block;
+    struct vfs_stat st, saved;
+    memset(&st, 0xa5, sizeof(st)); memcpy(&saved, &st, sizeof(st));
+    int rc = btrfs_ops.stat(NULL, &st);
+    btrfs_ops.open_leave(NULL);
+    return rc == -EBUSY && bm.tree_root_lba == root && bm.next_free_block == end &&
+           memcmp(&st, &saved, sizeof(st)) == 0 ? 0 : -1;
+}
+
 int btrfs_self_test(void) {
     if (!bm.mounted) {
         kprintf("[btrfs] self-test: SKIPPED (not mounted)\n");
@@ -2813,6 +2902,10 @@ int btrfs_self_test(void) {
         kprintf("[btrfs] FAIL: truncate admission\n"); return -21;
     }
     kprintf("[btrfs] PASS: direct truncate refuses under open lease before vnode access\n");
+    if (btrfs_test_stat_admission() != 0) {
+        kprintf("[btrfs] FAIL: stat admission\n"); return -22;
+    }
+    kprintf("[btrfs] PASS: stat refuses under open lease before vnode/output access\n");
 
 
 

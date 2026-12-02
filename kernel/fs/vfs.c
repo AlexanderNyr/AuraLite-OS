@@ -1599,25 +1599,7 @@ int vfs_mkfifo(const char *path, uint32_t mode) {
     return 0;
 }
 
-int vfs_stat(const char *path, struct vfs_stat *out) {
-    if (!out) return -EFAULT;
-    struct vnode *vn = resolve_path(path);
-    if (!vn) return -ENOENT;
-    if (vn->ops->stat) return (int)vfs_wrap_err(vn->ops->stat(vn, out), EIO);
-    /* Default stat: pull from vnode fields. */
-    memset(out, 0, sizeof(*out));
-    out->type  = vn->type;
-    out->mode  = vn->mode ? vn->mode : (vn->type == VFS_TYPE_DIR ? 0755 : 0644);
-    out->uid   = vn->uid;
-    out->gid   = vn->gid;
-    out->size  = vn->size;
-    out->inode = vn->inode_id;
-    out->nlink = 1;
-    out->mtime = vn->mtime;
-    out->ctime = vn->ctime;
-    out->atime = vn->atime;
-    return 0;
-}
+#include "kernel/fs/vfs_stat_path.h"
 
 /* ---- Q13: hard links (link(2)/linkat(2)) ---- */
 
@@ -1759,19 +1741,7 @@ static int append_mount_dirents(const char *path, struct vfs_dirent *out,
     return count;
 }
 
-int vfs_readdir(const char *path, struct vfs_dirent *out, int max) {
-    if (!out) return -EFAULT;
-    if (max <= 0) return -EINVAL;
-    struct vnode *vn = resolve_path(path);
-    if (!vn) return -ENOENT;
-    int err = vfs_check_perm(vn, 4 /* R_OK */, sched_current());
-    if (err != 0) return err;
-    if (vn->type != VFS_TYPE_DIR) return -ENOTDIR;
-    if (!vn->ops->readdir) return -ENOSYS;
-    int n = (int)vfs_wrap_err(vn->ops->readdir(vn, out, max), EIO);
-    if (n < 0) return n;
-    return append_mount_dirents(path, out, n, max);
-}
+#include "kernel/fs/vfs_readdir_path.h"
 
 void vfs_list(const char *path) {
     /* Try the generic readdir path first.  If the underlying fs supports it,

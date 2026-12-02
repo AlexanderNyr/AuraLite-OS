@@ -1,6 +1,6 @@
 # AuraLite OS — Filesystem Modernization Plan (`FSMODERN_PLAN.md`)
 
-## Status: M0 ✅ DONE (the instrument and the first numbers) · M1 ✅ DONE (/data survives a power-off) · M2 ✅ DONE (4 KiB blocks: /fat read 7.4×) · M3 ✅ DONE (fsync means something: /fat write+fsync survives SIGKILL) · M4 ✅ DONE (ext2 mount check CLEAN + conformant multi-group format; fat32 fsync ordered) · M5 ✅ DONE (validated) · M6 🟨 IN PROGRESS (M6a–M6z + M6aa–M6ae, root audit/history + FD gate + barriers + opt-in dual checkpoints) · M7 ⬜
+## Status: M0 ✅ DONE (the instrument and the first numbers) · M1 ✅ DONE (/data survives a power-off) · M2 ✅ DONE (4 KiB blocks: /fat read 7.4×) · M3 ✅ DONE (fsync means something: /fat write+fsync survives SIGKILL) · M4 ✅ DONE (ext2 mount check CLEAN + conformant multi-group format; fat32 fsync ordered) · M5 ✅ DONE (validated) · M6 🟨 IN PROGRESS (M6a–M6z + M6aa–M6an, root audit/history + FD gate + barriers + opt-in dual checkpoints) · M7 ⬜
 
 > **Baseline:** `bcc248f` + `patches/0001-HOME-H0-home-directory-and-the-user-database.patch`
 > (HOME_PLAN H0, 2026-11-22). Prerequisite plan: `HOME_PLAN.md` (H4 depends on
@@ -701,6 +701,123 @@ by private-root invariant. No format migration/volume sweep; untouched pre-fix
 hidden tail via legacy sparse WRITE remains separate gap. Raw namespace/
 attributes/other lookups/stat/readdir and full OFD/ports/background/scratch
 lifetime still open. **M6 NOT closed**, SAME phase, WEAK/reclaim OFF.
+
+**M6af receipt (2026-11-24):** GitHub69e6cd4 imports all40 M6u–M6ae files
+exactly; continue on clean new HEAD. For sparse WRITE pos>EOF, privately
+normalize old EOF via ae checked CoW walk, INCLUDING untouched boundary block
+and stale full extents, then use PRIVATE extent source and single edit+inode
+publication. Writer-only exact lookup separates error from missing key. Host14
+shapes/88 checked failures, baseline+4 negative controls and actual guest gap
+byte checks. Evidence has full regression results. No mount-time migration;
+adds bounded heap walk/CoW cost to sparse writes. On admitted failure append
+cursor/cache/media can change. Read/snapshot error-as-hole lookup semantics
+remain pending; raw namespace/attrs/lookup/stat/readdir, complete pointer/OFD/
+ports/background/scratch ownership still open. No power-loss atomicity/EXACT/
+GC/reuse/speed claim. **M6 NOT closed**, SAME phase, WEAK/reclaim OFF.
+
+**M6ag receipt (2026-11-24):** on unchanged GitHub69e6cd4+delivered af,
+common read_at now uses exact extent lookup for BOTH live and snapshot data.
+Metadata IO/invalid extent cannot be served as a successful zero hole; genuine
+missing key still zero. Captured-root isolation, inherited negative error with
+possibly copied earlier chunks (NO buffer rollback). Host18 shapes/132 failures
+incl real separate metadata-leaf backend fault, partial-prefix sentinels,
+malformed records and baseline+4 controls; calibrated lookup fault seams fix
+old root+leaf read-count assumption in prefix/af overwrite tests. Evidence has
+regressions. No all-path error propagation/adversarial fsck/EXACT proof, no new
+format/ABI/alloc/scan. Raw namespace/attrs/other lookups/stat/readdir and full
+OFD/ports/background/scratch lifecycle still open. SAME phase, **M6 NOT closed**,
+WEAK/reclaim OFF.
+
+**M6ah receipt (2026-11-24):** public driver .stat acquires exclusive admission
+before input/output access, retains through lookup and staged result copy,
+normal returns release. Busy and negative normal-return output preserved; exact
+inode length locally checked.16 forced legacy/v2 IO/pre-copy/post-copy pauses,
+zero-owner remount exclusion, busy state/cache/token/output preservation,
+error/unwind/retry/dir/remount and baseline+5 controls. Actual sequential guest
+SYS_STAT file/dir + busy driver receipt added. Evidence has regressions. DRIVER
+interval ONLY: VFS path-stat borrowed-vnode lookup-to-call gap, cached/default/
+symlink/fstat paths, raw namespace/attrs/lookup/readdir and complete pointer/
+OFD/ports/background/scratch closure STILL open. No held stat hook, no memcpy
+atomicity/malicious buffer ownership/fsck/persistent transaction/reclaim proof.
+**M6 NOT closed**, SAME phase, WEAK/reclaim OFF.
+
+**M6ai receipt (2026-11-24):** VFS path-stat acquires existing mount-set guard
+BEFORE resolver and retains through result/error unwind. Optional INTERNAL
+stat_held callback avoids recursive public AuraFS stat EBUSY; acquired ops
+membership required, missing hook pairs fail/unwind. Exact production function
+in vfs_stat_path.h, modeled resolver/error/mount seams but real stat/cache/IO.
+Host24 pauses incl no-owner remount exclusion and unrelated default-copy,
+legacy/fallback/errors and baseline+5 controls; guest missing/retry/root stat
+receipts. Evidence has regressions. Kernel ops layout grows, consumers rebuild;
+no disk/userspace ABI/format change. This closes ah's borrowed-vnode interval
+ONLY for path vfs_stat/covered operations; cached fstat, initial symlink/lstat,
+raw namespace/attrs/lookup/readdir and full OFD/ports/background/scratch lifetime
+remain open. Trusted context not authentication/epoch/forged-context proof,
+boot-stable mounts, no memcpy atomicity/EXACT/GC/reuse/speed/full stat-family
+closure. **M6 NOT closed**, SAME phase, WEAK/reclaim OFF.
+
+**M6aj receipt (2026-11-24):** new upstream91d1b96 GUIMODERN changes preserved;
+af–ai carried forward. vfs_fstat guarded BEFORE FD lookup through held/public/
+default output/error return; exact production header host test24pauses, legacy/
+v2, no-owner remount refusal, callback/default/error/unwind, baseline+5 controls.
+Guest invalid-FD retry/root descriptor receipts. NULL-output priority, quiet
+EBADF, callback negatives->EIO/positives->0 preserved; admission error can now
+precede EBADF, intentional fail-closed ordering. This is filesystem lease, NOT
+FD/OFD synchronization/concurrent close/reuse protection. lstat/symlink registry,
+raw namespace/attrs/readdir and full VFS/OFD/ports/background lifetime remain
+open. Evidence `docs/measurements/aurafs-m6aj-fstat-2026-11-24.md`.
+**M6 NOT closed**, SAME phase, WEAK/reclaim OFF.
+
+**M6ak receipt (2026-11-24):** lstat filesystem lease before registry through
+registered link result OR ordinary path fallback. INTERNAL vfs_stat_in_guard
+shares exact path body under caller-owned live context (no recursive acquire
+or release gap). Public path stat wrapper unchanged semantics. Registered-link
+callback negatives->EIO/positives->0, fallback path preserves its distinct
+errno/positive convention; NULL output now EFAULT before registry lookup.
+Host34 forced pauses, real bodies/backend/copy with modeled registry/resolver,
+no-owner remount refusal, baseline+5 controls; guest nofollow/follow/dangling/
+missing retry receipts. Evidence has regression results/upstream blockers.
+This is NOT registry synchronization: raw symlink unlink/free/create still
+bypass guard, concurrent unlink/FD close/reuse unresolved. Raw namespace/attrs/
+readlink/readdir and full VFS/OFD/ports/background lifetime remain open.
+**M6 NOT closed**, SAME phase, WEAK/reclaim OFF.
+
+**M6al receipt (2026-11-24):** exact readlink body retained under new wrapper
+mount-set lease before registry/OFD-path lookup through copy/stamp/error.
+NULL path/buffer then zero-size validation stays before admission, byte-count/
+short/no-NUL/nofollow/proc-FD parser and branch-specific timestamp unchanged.
+Host32 pauses, legacy/v2/pinned-no-owner; real readlink/guard/backend counters,
+modeled registry/FD-path/clock; baseline+5 controls. Guest retry/short copy/
+proc-FD dup/dangling target receipts. Evidence contains regressions and upstream
+blockers. Filesystem lease is NOT registry unlink/free or FD close/reuse safety;
+raw namespace/attrs/lookup/readdir and complete VFS/OFD/ports/background/scratch
+ownership still open. No speed/EXACT/reuse/GC claim; **M6 NOT closed**, SAME
+phase, WEAK/reclaim OFF.
+
+**M6am receipt (2026-11-24):** PUBLIC AuraFS readdir now exclusive before
+vnode read through enumeration/in-place output/final return; private held
+body, no VFS callback yet. Host24 exact-driver pauses (legacy/v2 pin/no-owner,
+IO success/error, name-copy/final-release), baseline+5 controls; guest actual
+opendir+fresh empty retry. Busy preserves output/cache/IO/state. Legacy tree
+walk SWALLOWS read failure into success/partial/empty; inode read can size0.
+Explicitly NOT fail-closed enumeration, output atomicity, structural validation
+or fsck. VFS lookup/permission before dispatch and mount-dirent append remain
+outside this DRIVER interval. Raw namespace/attrs, registry/FD concurrent
+unlink/close/reuse and full ownership still open. Evidence lists regressions.
+**M6 NOT closed**, SAME phase, WEAK/reclaim OFF.
+
+**M6an receipt (2026-11-24):** upstream advanced tobb1a38a/G1b.3; preserve it,
+carry af–am. VFS readdir mount-set guard BEFORE resolver through permissions,
+held/public callback and mount append/error unwind. New INTERNAL readdir_held
+ops hook checks acquired ops set, unpaired hook fails/unwinds; public driver
+still admitted. Kernel ops layout grows/rebuild, no disk/userspace ABI change.
+Host32 exact-function pauses, modeled resolver/permission/append +real driver/
+backend/copy, baseline+5 controls; guest missing retry/root mount-entry lanes.
+This closes am's VFS interval ONLY for covered operations, NOT raw namespace/
+attrs/other lookup/registry/FD unlink-close-reuse or complete ownership. Runtime
+walk still swallows read failure, partial output/size0 retained: NOT fail-closed
+enumeration/validation/fsck. Evidence has regressions/upstream blockers.
+**M6 NOT closed**, SAME phase, WEAK/reclaim OFF.
 
 Built by evolving btrfs.c per D2:
 
