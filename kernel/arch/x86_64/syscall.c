@@ -295,7 +295,24 @@ static int utimens_resolve(uint64_t user_times, uint64_t *atime, uint64_t *mtime
 #define MAP_PRIVATE           0x02
 #define MAP_FIXED             0x10
 #define MAP_ANONYMOUS         0x20
-#define MAP_POPULATE          0x4000
+/* Linux x86_64 values: the LX table forwards mmap(2) as an identity row
+ * ("same PROT_x and MAP_x values"), so these must be Linux's.  POPULATE used
+ * to be spelled 0x4000 -- Linux's MAP_NORESERVE -- which made an lx caller's
+ * NORESERVE reservation eager and rejected a real MAP_POPULATE outright. */
+#define MAP_POPULATE          0x8000
+/* Hint / historical flags with no effect on this kernel's lazy VMAs.  Linux
+ * accepts them on every MAP_PRIVATE/MAP_SHARED mapping, and stock glibc sends
+ * them: ld.so maps every DSO with MAP_COPY = MAP_PRIVATE|MAP_DENYWRITE, malloc
+ * reserves arenas with MAP_NORESERVE, pthread stacks carry MAP_STACK.
+ * Rejecting them broke every dynamically linked glibc program with "failed to
+ * map segment from shared object" (test_lx_lua, test_lx_dynamic). */
+#define MAP_DENYWRITE         0x0800
+#define MAP_EXECUTABLE        0x1000
+#define MAP_NORESERVE         0x4000
+#define MAP_NONBLOCK          0x10000
+#define MAP_STACK             0x20000
+#define MAP_IGNORED_HINTS     (MAP_DENYWRITE | MAP_EXECUTABLE | MAP_NORESERVE | \
+                               MAP_NONBLOCK | MAP_STACK)
 
 static int copy_user_path(char *dst, uint64_t user_path) {
     return copy_string_from_user(dst, (const char *)(uintptr_t)user_path,
@@ -647,8 +664,12 @@ static uint64_t syscall_mmap(uint64_t addr, uint64_t len, uint64_t prot,
         return (uint64_t)-EINVAL;
 
     uint64_t map_type = flags & (MAP_SHARED | MAP_PRIVATE);
+    /* Flags with semantics this kernel does not implement (MAP_FIXED_NOREPLACE,
+     * MAP_HUGETLB, MAP_32BIT, MAP_GROWSDOWN, MAP_SYNC, ...) stay refused:
+     * failing loudly beats silently mapping something different. */
     uint64_t supported_flags =
-        MAP_SHARED | MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_POPULATE;
+        MAP_SHARED | MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_POPULATE |
+        MAP_IGNORED_HINTS;
 
     if ((map_type != MAP_SHARED && map_type != MAP_PRIVATE) ||
         (flags & ~supported_flags) != 0) {
@@ -826,7 +847,6 @@ static uint64_t syscall_munmap(uint64_t addr, uint64_t len) {
 
     address_space_t *as = cur->aspace;
 
-    int shared_file = 0;
     struct ofd *shared_ofd = NULL;
     uint64_t file_off = 0;
 
@@ -847,7 +867,6 @@ static uint64_t syscall_munmap(uint64_t addr, uint64_t len) {
             return (uint64_t)-EINVAL;
         }
 
-        shared_file = 1;
         shared_ofd = v->file;
         file_off = v->file_off + delta;
         vfs_ofd_get(shared_ofd);

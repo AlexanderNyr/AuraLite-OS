@@ -59,7 +59,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Measured at the I6 landing commit.  When your change removes casts or
 # migrates includes to arch.h, lower the number in the SAME commit --
 # that is the ratchet clicking, and the whole point.
-BASELINE_UINT64_CASTS = 449   # was 403; the graphics-driver rewrite
+BASELINE_UINT64_CASTS = 447   # was 449 (G1b, PR #27, paid 2 and left the
+                              # pin slack -- re-pinned with the G1b include fix);
+                              # before that: was 403; the graphics-driver rewrite
                               # (PR #12, 7fac1bd "feat(graphics):
                               # modernize graphics driver") added 43 casts
                               # in drivers/framebuffer/graphics.c (2 -> 45).
@@ -116,7 +118,11 @@ BASELINE_UINT64_CASTS = 449   # was 403; the graphics-driver rewrite
                               # addresses: uintptr_t would be a lie here on
                               # every lane (the syscall ABI is uint64_t), so
                               # the pin moves rather than the code
-BASELINE_X64_INCLUDES = 69    # was 80; the portio.h -> arch.h batch paid 11
+BASELINE_X64_INCLUDES = 69    # G1b (PR #27) added 3 (process.c: smp.h, tlb_shootdown.h;
+                              # thread.c: irqflags.h); the fix paid them back by
+                              # routing paging.h/irqflags.h through arch.h in
+                              # process.c and thread.c (.text byte-identical).
+                              # was 80; the portio.h -> arch.h batch paid 11
 BASELINE_ASM_FILES    = 27    # was 33 at V6 arming; V6 batch paid 4, RESIDUE2
                               # T6 paid 1 (arch_compiler_barrier), T8 paid 2 (vfs.c
                               # pipe-wait sti -> arch_irq_enable; RES-06 receipt:

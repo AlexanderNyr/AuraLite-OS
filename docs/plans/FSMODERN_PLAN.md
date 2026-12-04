@@ -908,3 +908,37 @@ folklore problem in a new place.
 3. `/home` says `storage=aurafS`, and `HOME_PLAN`'s H4 flips DONE.
 4. The README's first paragraph about storage contains one measured number and
    one honest boundary.
+
+## M6ao — runtime readdir error propagation (2026-12-02)
+
+Readdir-only checked traversal replaces the swallowing visitor for listings:
+bounded address/LBA/type/count/key-order/payload validation per loaded block,
+checked interior child pointers, bounded depth+steps heap-frame DFS, exact
+inode-record lookup on the captured root, and structural dir-record rejection;
+failure returns `-EIO`, success publishes real sizes. Legacy tree_visit
+consumers untouched; admission/held routing and argument priority unchanged.
+Upstreamb0f726f imports af–an exactly, so ao ships as an incremental only.
+
+Not claimed: rollback or atomic/owner-safe output (prefix and one partial
+failing entry may remain), global tree/fsck validation beyond the listed
+directory's reachable blocks, uniqueness/overlap/separator proofs, cap-truncated
+tail validation, cycle impossibility. Raw namespace/attrs and other bypassing
+lookups, registry/FD/OFD unlink-close-reuse and complete VFS/OFD/ports/
+background/scratch lifetime remain open; no auth/EXACT/reuse/GC/closure or
+speed/fairness claim. SAME M6, WEAK/reclaim OFF. Evidence
+`docs/measurements/aurafs-m6ao-runtime-readdir-errors-2026-12-02.md`.
+
+## M6ap — fail-closed namespace mutations (2026-12-02)
+
+`tree_lookup_found` separates absent-key from unreadable-block for `dir_slot`;
+`inode_get` requires exact `INODE_REC_SIZE`; rmdir emptiness is a checked
+bounded scan (tombstones skipped, `-EIO` on failure, `-ENOTEMPTY` when
+non-empty); `inode_update` failures are reported in unlink/rmdir/link/settimes;
+the swallowing visitor is deleted with no runtime consumer left. Delivered
+cumulatively with M6ao on clean `b0f726f`.
+
+Not claimed: rollback/atomic namespace edits, global fsck or uniqueness proofs,
+validated deep/cyclic chain absence, raw-bypass serialisation, admission for
+raw mutations, `tree_stats` error propagation, other drivers, POSIX errno
+audit, speed/fairness. SAME M6, WEAK/reclaim OFF. Evidence
+`docs/measurements/aurafs-m6ap-namespace-errors-2026-12-02.md`.

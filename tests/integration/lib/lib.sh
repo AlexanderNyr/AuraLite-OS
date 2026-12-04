@@ -5,7 +5,10 @@
 #   il_init                            — set up ROOT, ISO, BUILD, LOG, etc.
 #                                        env knobs: IL_NIC (default e1000),
 #                                        IL_SMP (default 2), IL_CPU (default
-#                                        qemu64; e.g. "qemu64,+rdrand,+rdseed")
+#                                        qemu64; e.g. "qemu64,+rdrand,+rdseed"),
+#                                        IL_TIMEOUT_SCALE (default 1; multiplies
+#                                        every il_run_qemu/_prompt budget, e.g.
+#                                        3 on a slow TCG-only host)
 #   il_have <bin>...                   — assert helper binaries exist
 #   il_make_disk <path> <MiB> <magic>  — create raw image with magic in sector 0
 #   il_run_qemu <log> <timeout_s> [-- <extra qemu args>]
@@ -258,10 +261,25 @@ _il_feed_queue() {
 }
 
 # -------- QEMU launcher --------
+# IL_TIMEOUT_SCALE: case budgets are tuned for the CI runner.  A slower host
+# (TCG without KVM on 2 vCPUs, a loaded laptop) can blow a budget while the
+# guest is still healthy -- test_smp's 15 s once expired with the loader
+# still reading the 25 MB initrd.  The scale multiplies the hard QEMU budget
+# only; content gates (il_send_wait) and asserts are untouched, and the
+# default 1 keeps every case's historical timing.  Accepts integers or
+# decimals ("2", "1.5"); the result is rounded up to whole seconds.
+_il_scale_timeout() {
+    local t="$1" scale="${IL_TIMEOUT_SCALE:-1}"
+    case "$scale" in
+        ''|*[!0-9.]*|*.*.*) scale=1 ;;
+    esac
+    awk -v t="$t" -v s="$scale" 'BEGIN { v = t * s; r = int(v); if (r < v) r++; if (r < 1) r = 1; print r }'
+}
+
 # il_run_qemu <log_path> <timeout_secs> [extra qemu args...]
 il_run_qemu() {
     local log="$1"; shift
-    local timeout_s="$1"; shift
+    local timeout_s; timeout_s=$(_il_scale_timeout "$1"); shift
     local extra=( "$@" )
 
     # Ensure the log directory exists
@@ -355,7 +373,7 @@ il_run_qemu() {
 # Usage: il_send_prompt "..."; ...; il_run_qemu_prompt LOG TIMEOUT [qemu args]
 il_run_qemu_prompt() {
     local log="$1"; shift
-    local timeout_s="$1"; shift
+    local timeout_s; timeout_s=$(_il_scale_timeout "$1"); shift
     local extra=( "$@" )
     local smp="${IL_SMP:-2}"
     local selftest="${IL_SELFTEST:-full}"

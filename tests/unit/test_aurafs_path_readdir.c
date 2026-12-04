@@ -79,9 +79,9 @@ static void path_pause(struct vnode *dir, struct vnode *file, int where, int fai
     pthread_mutex_lock(&lock); go = 1; pthread_cond_broadcast(&cond); pthread_mutex_unlock(&lock);
     assert(!pthread_join(t, NULL) && !aurafs_open_admission.state); watch_end = 0; watched = NULL; seam = -1; fail_root = fail_io = 0;
     if (fail) {
-        /* Current traversal swallows root read error: preserve and EXPOSE old
-         * zero-count success; this admission milestone is NOT fail-closed IO. */
-        assert(enum_rc == 1 && !strcmp(entries[0].name, "mounted"));
+        /* M6ao: checked walk now propagates IO failure, no false empty
+         * success and no VFS mount append after a failed driver result. */
+        assert(enum_rc == -EIO && !memcmp(entries, saved, sizeof(entries)));
     } else { assert(enum_rc == 2); check_entry(&entries[0], file->inode_id); }
     assert(btrfs_ops.readdir(dir, entries, 2) == 1 && !aurafs_open_admission.state); check_entry(&entries[0], file->inode_id);
     assert(aurafs_snapshot_release(&pin) == 0 && btrfs_sync(NULL) == 0); pauses++;

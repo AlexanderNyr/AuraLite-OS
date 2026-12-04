@@ -1001,3 +1001,39 @@ intervals now covered only against participating operations; raw namespace/
 attrs/lookup/registry/FD unlink-close-reuse and full VFS/OFD/ports/background/
 scratch lifetime open. SAME M6, WEAK/reclaim OFF, no auth/EXACT/reuse/GC/closure.
 Evidence `docs/measurements/aurafs-m6an-path-readdir-2026-11-24.md`.
+
+## M6ao — runtime readdir error propagation (2026-12-02)
+
+Listed directory metadata is now read through a checked, bounded traversal
+(`enum_load`/`enum_inode`/`enum_walk` in btrfs.c) instead of the legacy visitor
+that swallowed backend read failures into an empty/partial success. Invalid
+block address/alignment/LBA/type/count/key-order/payload ranges, unreachable or
+wrong-sized inode records, malformed dir records (short, empty or over-long
+names, NUL/`/`, unknown type, inode 0) and cycle/depth/step exhaustion all fail
+the listing with `-EIO`; a real inode size is published or the entry is
+rejected, never size0. Cap-full truncation stays success. Legacy `tree_visit`
+callers (rmdir, mount auditor) unchanged. Host 420 checked faults + hostile
+metadata shapes, baseline+5 controls; am/an swallowed-IO assertions corrected.
+No rollback/atomic output: a prefix and one partial failing entry may remain.
+Local validation only, not fsck: no global separator/unique-reference/overlap
+proof, no cross-item type consistency, no raw-bypass serialization. Raw
+namespace/attrs, registry/FD unlink-close-reuse and full VFS/OFD/ports/
+background/scratch lifetime still open; no auth/EXACT/GC/speed closure.
+SAME M6, WEAK/reclaim OFF. Evidence:
+`docs/measurements/aurafs-m6ao-runtime-readdir-errors-2026-12-02.md`.
+
+## M6ap — fail-closed namespace mutations (2026-12-02)
+
+rmdir/unlink/rename can no longer act on an unreadable tree: `dir_slot` gets a
+lookup that distinguishes "absent" from "unreadable", `inode_get` requires an
+exact record, rmdir's emptiness check is the checked bounded scan with
+tombstones skipped (`-EIO` on error, `-ENOTEMPTY` when children remain), and
+link-count/timestamp updates are reported instead of ignored. The swallowing
+`tree_visit` visitor is gone (rmdir was its last caller); `tree_stats`
+diagnostics stay best-effort. No rollback: a reported error may leave the name
+removed, both rename names present or a stale counter. Scan validation is local
+to the removed directory, not fsck; raw namespace/attrs still bypass admission
+and need external serialisation. Host 14 shapes/112 checks/92 fired faults +
+baseline and six controls; 23 FS suites + 23 sanitizer runs. SAME M6,
+WEAK/reclaim OFF. Evidence:
+`docs/measurements/aurafs-m6ap-namespace-errors-2026-12-02.md`.

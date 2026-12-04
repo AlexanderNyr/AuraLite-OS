@@ -18,10 +18,16 @@ LOG="$IL_LOGDIR/smp.log"
 IL_LAST_LOG="$LOG"
 trap il_dump_on_error EXIT
 
-il_send_delay 6
+# Gate on the self-test receipt instead of a guessed 6 s sleep, and give the
+# boot a real budget: under TCG on a 2-vCPU host the old 15 s expired while
+# the loader was still reading the initrd (the guest was healthy: the shell
+# prompt arrives at ~24 s there, with 3 APs online and PASS).  45 s keeps ~2x
+# headroom over that host; IL_TIMEOUT_SCALE stretches it further if needed.
+# `exit` does not power the guest off, so every run spends the full budget.
+il_send_wait "[smp] PASS:" 45
 il_send "exit"
 
-il_run_qemu "$LOG" 15 -smp 4
+il_run_qemu "$LOG" 45 -smp 4
 
 il_assert_grep "$LOG" "\[smp\]"        "SMP subsystem ran"
 il_assert_grep "$LOG" "\[smp\] PASS:"  "SMP self-test PASS"

@@ -67,9 +67,9 @@ static void run_pause(struct vnode *dir, struct vnode *file, int where, int fail
     pthread_mutex_lock(&lock); go = 1; pthread_cond_broadcast(&cond); pthread_mutex_unlock(&lock);
     assert(!pthread_join(t, NULL) && !aurafs_open_admission.state); watch_end = 0; watched = NULL; seam = -1; fail_root = fail_io = 0;
     if (fail) {
-        /* Current traversal swallows root read error: preserve and EXPOSE old
-         * zero-count success; this admission milestone is NOT fail-closed IO. */
-        assert(enum_rc == 0 && !memcmp(entries, saved, sizeof(entries)));
+        /* M6ao: checked walk now propagates IO failure, no false empty
+         * success and no VFS mount append after a failed driver result. */
+        assert(enum_rc == -EIO && !memcmp(entries, saved, sizeof(entries)));
     } else { assert(enum_rc == 1); check_entry(&entries[0], file->inode_id); }
     assert(btrfs_ops.readdir(dir, entries, 2) == 1 && !aurafs_open_admission.state); check_entry(&entries[0], file->inode_id);
     assert(aurafs_snapshot_release(&pin) == 0 && btrfs_sync(NULL) == 0); pauses++;
@@ -99,7 +99,7 @@ int main(void) {
         assert(btrfs_sync(NULL) == 0 && btrfs_init(0) == 0); dir = btrfs_lookup(NULL, "enumdir"); file = btrfs_lookup(NULL, "enumdir/entry");
         assert(dir && file && btrfs_ops.readdir(dir, buf, 2) == 1); check_entry(&buf[0], file->inode_id);
     }
-    printf("AuraFS M6am: PASS (%u real readdir pauses; legacy/v2 metadata success-error, partial name publication/final release, no-owner remount refusal, busy preservation, legacy swallowed-IO convention and retry)\n", pauses);
+    printf("AuraFS M6am: PASS (%u real readdir pauses; legacy/v2 metadata success-error, partial name publication/final release, no-owner remount refusal, busy preservation, checked IO error unwind and retry)\n", pauses);
     return 0;
 }
 

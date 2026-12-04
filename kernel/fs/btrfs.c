@@ -517,6 +517,33 @@ static int tree_lookup(uint64_t root_lba, uint64_t obj, uint32_t typ, uint64_t o
     return 0;
 }
 
+/* M6ap: the difference between "the key is absent" and "the block could not be
+ * read" matters for every caller that decides whether to insert or remove. The
+ * old tree_lookup folded both into -1, and the directory collision-chain search
+ * then treated an unreadable leaf as "this name is free". This variant reports
+ * a read/validation failure as -1 and a genuinely absent key as 0/found=0. */
+static int tree_lookup_found(uint64_t root_lba, uint64_t obj, uint32_t typ,
+                             uint64_t off, uint8_t *out, uint32_t cap,
+                             uint32_t *out_size, int *found) {
+    *found = 0;
+    if (!root_lba) return -1;
+    uint64_t path_lbas[BTRFS_MAX_LEVELS];
+    int path_ci[BTRFS_MAX_LEVELS];
+    int depth = 0;
+    if (tree_descend(root_lba, obj, typ, off, path_lbas, path_ci, &depth,
+                     bscratch) != 0) return -1;
+    int idx = leaf_find(bscratch, obj, typ, off);
+    if (idx < 0) return 0;                 /* leaf read OK, key really absent */
+    uint32_t dd = 0, ds = 0;
+    uint64_t oo; uint32_t tt; uint64_t ff;
+    leaf_get(bscratch, idx, &oo, &tt, &ff, &dd, &ds);
+    if (ds > cap) ds = cap;
+    if (out) memcpy(out, bscratch + dd, ds);
+    if (out_size) *out_size = ds;
+    *found = 1;
+    return 0;
+}
+
 /* Preserve the existing 28-byte item layout and checksum trailer. */
 static int leaf_room(int count, const struct leaf_slot *slots) {
     uint32_t used = 36 + (uint32_t)count * 28;
@@ -853,37 +880,11 @@ static int tree_remove(uint64_t root_lba, uint64_t obj, uint32_t typ, uint64_t o
 typedef int (*tree_visit_fn)(uint64_t obj, uint32_t typ, uint64_t off,
                              const uint8_t *data, uint32_t size, void *ctx);
 
-static int tree_visit_node(uint64_t lba, uint64_t obj, uint32_t typ,
-                           tree_visit_fn fn, void *ctx) {
-    uint8_t blk[4096];
-    if (blk_read(lba, blk) != 0) return 0;
-    if (blk_type_hdr(blk) == BT_LEAF) {
-        int n = leaf_nslots(blk);
-        for (int i = 0; i < n; i++) {
-            uint64_t o; uint32_t t, dd, ds; uint64_t f;
-            leaf_get(blk, i, &o, &t, &f, &dd, &ds);
-            if (o == obj && t == typ) {
-                int rc = fn(o, t, f, blk + dd, ds, ctx);
-                if (rc) return rc;
-            }
-        }
-        return 0;
-    }
-    int np = root_nptrs(blk);
-    for (int i = 0; i < np; i++) {
-        uint64_t o, f, c; uint32_t t;
-        root_get(blk, i, &o, &t, &f, &c);
-        int rc = tree_visit_node(c, obj, typ, fn, ctx);
-        if (rc) return rc;
-    }
-    return 0;
-}
-
-static int tree_visit(uint64_t root_lba, uint64_t obj, uint32_t typ,
-                      tree_visit_fn fn, void *ctx) {
-    if (!root_lba) return -1;
-    return tree_visit_node(root_lba, obj, typ, fn, ctx);
-}
+/* M6ap: the legacy visitor that turned a failed blk_read into an empty result
+ * is gone -- rmdir was its last caller. rmdir now uses the checked bounded
+ * enumeration, so no runtime consumer can mistake an unreadable directory for
+ * an empty one. tree_stats (diagnostics) keeps its own unchecked best-effort
+ * behaviour on purpose. */
 
 static void tree_stats_node(uint64_t lba, int lvl, int *max_depth,
                             uint32_t *leaves, uint32_t *items) {
@@ -913,9 +914,15 @@ static void tree_stats(uint64_t root_lba, int *depth, uint32_t *leaves, uint32_t
  * SECTION 6: RECORD HELPERS
  * ============================================================================ */
 
+/* M6ap: an inode record must be exactly INODE_REC_SIZE. A short record used
+ * to be truncated into the caller's buffer, leaving the tail as uninitialised
+ * stack -- and namespace mutations then decided "is this a directory?" from
+ * those stale bytes. Read errors and short/oversized records fail closed. */
 static int inode_get(uint64_t ino, uint8_t *rec) {
-    return tree_lookup(bm.tree_root_lba, ino, BTRFS_ITYPE_INODE, 0, rec,
-                       INODE_REC_SIZE, NULL);
+    uint32_t got = 0;
+    if (tree_lookup(bm.tree_root_lba, ino, BTRFS_ITYPE_INODE, 0, rec,
+                    INODE_REC_SIZE, &got) != 0) return -1;
+    return got == INODE_REC_SIZE ? 0 : -1;
 }
 static int inode_update(uint64_t ino, const uint8_t *rec) {
     return tree_insert(bm.tree_root_lba, ino, BTRFS_ITYPE_INODE, 0, rec,
@@ -939,9 +946,11 @@ static int dir_slot(uint64_t root, uint64_t parent, const char *name,
     uint64_t vacant = (uint64_t)-1;
     for (uint64_t i = 0; i < DIR_CHAIN_LIMIT; i++) {
         uint64_t off = hash | (i << 16);
-        uint32_t n = 0;
-        if (tree_lookup(root, parent, BTRFS_ITYPE_DIR, off, record,
-                        BTRFS_MAX_PATH + 24, &n) != 0) {
+        uint32_t n = 0; int present = 0;
+        /* M6ap: an unreadable leaf is an error, never "the name is free". */
+        if (tree_lookup_found(root, parent, BTRFS_ITYPE_DIR, off, record,
+                              BTRFS_MAX_PATH + 24, &n, &present) != 0) return -1;
+        if (!present) {
             *key = vacant == (uint64_t)-1 ? off : vacant;
             *found = 0; *size = 0; return 0;
         }
@@ -1599,17 +1608,133 @@ static int btrfs_truncate_held(struct vnode *vn, uint64_t new_size) {
     return 0;
 }
 
+/* Readdir-only checked traversal. Heap frames bound stack use and work;
+ * legacy tree_visit used by rmdir/other callers remains unchanged. */
+/* Local listing metadata bounds for traversal AND inode descent. Does not
+ * assert global separator ranges, unique references or full fsck semantics. */
+static int enum_load(uint64_t lba, uint8_t *blk, uint64_t end) {
+    if (lba < BTRFS_FIRST_FREE || lba % BTRFS_NODE_SIZE ||
+        lba >= end || end - lba < BTRFS_NODE_SIZE || blk_read(lba, blk) != 0 ||
+        r64(blk + 24) != lba) return -1;
+    uint32_t type = r32(blk + 12), n = r32(blk + 32);
+    if (type == BT_ROOT) {
+        if (!n || n > MAX_NODE_PTRS) return -1;
+    } else if (type == BT_LEAF) {
+        if (n > MAX_LEAF_ITEMS) return -1;
+    } else return -1;
+    uint64_t po = 0, pf = 0; uint32_t pt = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t o, off; uint32_t t;
+        if (type == BT_ROOT) {
+            uint64_t child; root_get(blk, (int)i, &o, &t, &off, &child);
+            if (child < BTRFS_FIRST_FREE || child % BTRFS_NODE_SIZE ||
+                child >= end || end - child < BTRFS_NODE_SIZE) return -1;
+        } else {
+            uint32_t dd, ds; leaf_get(blk, (int)i, &o, &t, &off, &dd, &ds);
+            if (dd < 36 + n * 28 || dd > BTRFS_CSUM_OFFSET ||
+                ds > BTRFS_CSUM_OFFSET - dd) return -1;
+        }
+        if (i && key_cmp(po, pt, pf, o, t, off) >= 0) return -1;
+        po = o; pt = t; pf = off;
+    }
+    return 0;
+}
+static int enum_inode(uint64_t root, uint64_t ino, uint8_t *rec, uint64_t end) {
+    uint8_t blk[BTRFS_NODE_SIZE]; uint64_t lba = root;
+    for (unsigned depth = 0; depth < BTRFS_MAX_LEVELS; depth++) {
+        if (enum_load(lba, blk, end) != 0) return -1;
+        if (blk_type_hdr(blk) == BT_LEAF) {
+            int index = leaf_find(blk, ino, BTRFS_ITYPE_INODE, 0);
+            if (index < 0) return -1;
+            uint64_t o, off; uint32_t t, dd, ds;
+            leaf_get(blk, index, &o, &t, &off, &dd, &ds);
+            if (ds != INODE_REC_SIZE) return -1;
+            memcpy(rec, blk + dd, INODE_REC_SIZE);
+            return 0;
+        }
+        int ci = root_child_for(blk, ino, BTRFS_ITYPE_INODE, 0);
+        uint64_t o, off; uint32_t t; root_get(blk, ci, &o, &t, &off, &lba);
+    }
+    return -1;
+}
+struct enum_frame { uint8_t blk[BTRFS_NODE_SIZE]; uint32_t next, count, type; };
+static int enum_walk(uint64_t root, uint64_t ino, uint64_t end, tree_visit_fn emit, void *ctx) {
+    struct enum_frame *frames = kmalloc(sizeof(*frames) * BTRFS_MAX_LEVELS);
+    if (!frames) return -1;
+    uint32_t depth = 0, steps = 0;
+    uint64_t lba = root;
+    int load = 1, rc = -1;
+    for (;;) {
+        if (++steps > AURAFS_MOUNT_MAX_STEPS) goto out;
+        struct enum_frame *f = &frames[depth];
+        if (load) {
+            if (enum_load(lba, f->blk, end) != 0) goto out;
+            f->next = 0; f->type = blk_type_hdr(f->blk);
+            f->count = r32(f->blk + 32);
+            if (f->type == BT_LEAF) {
+                if (f->count > MAX_LEAF_ITEMS) goto out;
+            } else if (f->type == BT_ROOT) {
+                if (!f->count || f->count > MAX_NODE_PTRS) goto out;
+            } else goto out;
+            load = 0;
+        }
+        if (f->next == f->count) {
+            if (!depth) { rc = 0; goto out; }
+            depth--; continue;
+        }
+        uint32_t index = f->next++;
+        uint64_t o, off; uint32_t t;
+        if (f->type == BT_ROOT) {
+            root_get(f->blk, (int)index, &o, &t, &off, &lba);
+            if (depth + 1 >= BTRFS_MAX_LEVELS) goto out;
+            depth++; load = 1;
+        } else {
+            uint32_t dd, ds;
+            leaf_get(f->blk, (int)index, &o, &t, &off, &dd, &ds);
+            if (dd < 36 + f->count * 28 || dd > BTRFS_CSUM_OFFSET ||
+                ds > BTRFS_CSUM_OFFSET - dd) goto out;
+            if (o == ino && t == BTRFS_ITYPE_DIR) {
+                int e = emit(o, t, off, f->blk + dd, ds, ctx);
+                if (e < 0) goto out;
+                if (e > 0) { rc = 0; goto out; } /* buffer full, not IO */
+            }
+        }
+    }
+out:
+    kfree(frames);
+    return rc;
+}
+
+/* M6ap: rmdir emptiness scan. Any structural or IO error fails the scan, so a
+ * directory is removed only after a complete, validated, bounded listing. */
+struct enum_children { uint32_t live; };
+static int count_children(uint64_t o, uint32_t t, uint64_t off,
+                          const uint8_t *d, uint32_t s, void *c) {
+    (void)o; (void)t; (void)off;
+    if (!s) return 0;                       /* deleted collision-chain slot */
+    if (s < 16) return -1;
+    uint32_t nl = r32(d + 12);
+    if (nl == 0 || nl >= VFS_PATH_MAX || nl != s - 16 || !r64(d)) return -1;
+    if (r32(d + 8) != BTRFS_FT_DIR && r32(d + 8) != BTRFS_FT_REG) return -1;
+    ((struct enum_children *)c)->live++;
+    return 0;
+}
+
 /* Directory entry enumeration callback context. */
-struct dir_enum { struct vfs_dirent *out; int max; int count; };
+struct dir_enum { struct vfs_dirent *out; int max; int count; uint64_t root, end; };
 
 static int dir_emit(uint64_t o, uint32_t t, uint64_t off, const uint8_t *d,
                     uint32_t s, void *c) {
     (void)o; (void)t; (void)off; (void)s;
-    if (s < 16) return 0; /* deleted collision-chain slot */
+    if (!s) return 0; /* deleted collision-chain slot */
+    if (s < 16) return -1;
     struct dir_enum *e = (struct dir_enum*)c;
     if (e->count >= e->max) return 1;
     uint32_t nl = r32(d + 12);
-    if (nl == 0 || nl >= VFS_PATH_MAX) return 0;
+    if (nl == 0 || nl >= VFS_PATH_MAX || nl != s - 16 ||
+        !r64(d) || (r32(d + 8) != BTRFS_FT_DIR && r32(d + 8) != BTRFS_FT_REG)) return -1;
+    for (uint32_t i = 0; i < nl; i++)
+        if (!d[16 + i] || d[16 + i] == '/') return -1;
     struct vfs_dirent *de = &e->out[e->count];
     memset(de, 0, sizeof(*de));
     memcpy(de->name, d + 16, nl);
@@ -1624,16 +1749,10 @@ static int dir_emit(uint64_t o, uint32_t t, uint64_t off, const uint8_t *d,
      * same one btrfs_read uses), so read it.  The directory item itself
      * carries ino + type + name and never had a size to give. */
     uint8_t irec[INODE_REC_SIZE];
-    if (inode_get(de->inode, irec) == 0) de->size = r64(irec + 24);
+    if (enum_inode(e->root, de->inode, irec, e->end) != 0) return -1;
+    de->size = r64(irec + 24);
 
     e->count++;
-    return 0;
-}
-
-static int count_dir_children(uint64_t o, uint32_t t, uint64_t off,
-                              const uint8_t *d, uint32_t s, void *c) {
-    (void)o; (void)t; (void)off; (void)d; (void)s;
-    if (s >= 16) (*(int*)c)++;
     return 0;
 }
 
@@ -1641,7 +1760,7 @@ static int btrfs_readdir_held(struct vnode *vn, struct vfs_dirent *out, int max)
 /* Public driver interval. VFS readdir uses explicit held callback under
  * prelookup mount-set guard; raw borrowed-pointer consumers remain caller-owned;
  * no recursive ownership inferred from a writer bit. Raw namespace mutations
- * still require external serialization. Enumeration errors remain legacy. */
+ * still require external serialization. Checked enumeration errors unwind. */
 static int btrfs_readdir(struct vnode *vn, struct vfs_dirent *out, int max) {
     if (aurafs_admission_exclusive(&aurafs_open_admission) != 0) return -EBUSY;
     int rc = btrfs_readdir_held(vn, out, max);
@@ -1654,10 +1773,10 @@ static int btrfs_readdir_held(struct vnode *vn, struct vfs_dirent *out, int max)
     if (!v || !v->is_dir) return -1;
     if (max <= 0) return 0; /* Preserve valid-directory zero/negative cap. */
     if (!out) return -1;
-    struct dir_enum e = { out, max, 0 };
-    /* Deliberately retain current traversal/error/partial-output behavior.
-     * This lease does NOT turn read failure into fail-closed enumeration. */
-    tree_visit(bm.tree_root_lba, v->objectid, BTRFS_ITYPE_DIR, dir_emit, &e);
+    struct dir_enum e = { out, max, 0, bm.tree_root_lba, bm.next_free_block };
+    /* Captured root; raw bypassing mutations still require serialization.
+     * Negative result may leave a copied prefix/partial failing entry. */
+    if (enum_walk(e.root, v->objectid, e.end, dir_emit, &e) != 0) return -EIO;
     return e.count;
 }
 
@@ -1705,13 +1824,11 @@ static int btrfs_unlink(void *fs_data, const char *path) {
         return -1;
     bm.tree_root_lba = nr;
     uint64_t links = r64(rec + 32);
-    if (links > 1) {
-        w64(rec + 32, links - 1);
-        inode_update(ino, rec);
-    } else {
-        w64(rec + 32, 0);
-        inode_update(ino, rec);
-    }
+    w64(rec + 32, links > 1 ? links - 1 : 0);
+    /* M6ap: the link-count write used to be fire-and-forget. It is reported
+     * now. The name is already gone at this point -- the failure is visible,
+     * there is no rollback of the removal. */
+    if (inode_update(ino, rec) != 0) return -EIO;
     bv_evict(path);
     kprintf("[btrfs] unlink: removed '%s' (ino %llu, links %llu)\n",
             path, (unsigned long long)ino, (unsigned long long)r64(rec + 32));
@@ -1730,18 +1847,22 @@ static int btrfs_rmdir(void *fs_data, const char *path) {
     if (inode_get(ino, rec) != 0) return -1;
     if (!(r64(rec + 0) & 0x4000)) return -1;
 
-    /* must be empty: no DIR entries under it */
-    int child_count = 0;
-    tree_visit(bm.tree_root_lba, ino, BTRFS_ITYPE_DIR,
-               count_dir_children, &child_count);
-    if (child_count > 0) return -1;
+    /* Must be empty. The scan is checked: a metadata read failure is -EIO and
+     * the directory stays, instead of an unreadable directory being taken for
+     * an empty one and removed with its children orphaned. The root and append
+     * end are captured before the scan; raw bypassing mutations still need
+     * external serialisation. */
+    struct enum_children kids = {0};
+    if (enum_walk(bm.tree_root_lba, ino, bm.next_free_block, count_children,
+                  &kids) != 0) return -EIO;
+    if (kids.live) return -ENOTEMPTY;
 
     uint64_t nr;
     if (dir_remove(bm.tree_root_lba, parent, base, &nr) != 0)
         return -1;
     bm.tree_root_lba = nr;
     w64(rec + 32, 0);
-    inode_update(ino, rec);
+    if (inode_update(ino, rec) != 0) return -EIO;  /* M6ap: reported, no rollback */
     bv_evict(path);
     kprintf("[btrfs] rmdir: removed '%s' (ino %llu)\n", path,
             (unsigned long long)ino);
@@ -1800,7 +1921,7 @@ static int btrfs_link(void *fs_data, const char *old_path, const char *new_path)
         return -1;
     bm.tree_root_lba = nr;
     w64(rec + 32, r64(rec + 32) + 1);
-    inode_update(ino, rec);
+    if (inode_update(ino, rec) != 0) return -EIO;  /* M6ap: reported, no rollback */
     kprintf("[btrfs] link: '%s' -> '%s' (ino %llu, links %llu)\n",
             old_path, new_path, (unsigned long long)ino,
             (unsigned long long)r64(rec + 32));
@@ -1815,7 +1936,7 @@ static int btrfs_settimes(struct vnode *vn, uint64_t atime, uint64_t mtime) {
     w64(rec + 40, atime);
     w64(rec + 48, mtime);
     w64(rec + 56, mtime);
-    inode_update(v->objectid, rec);
+    if (inode_update(v->objectid, rec) != 0) return -EIO;  /* M6ap: reported */
     return 0;
 }
 

@@ -12,7 +12,7 @@
 #include "kernel/proc/elf.h"
 #include "kernel/proc/pe.h"
 #include "kernel/proc/user.h"
-#include "kernel/arch/x86_64/paging.h"
+#include "kernel/arch/arch.h"        /* paging.h (forwarded) */
 #include "kernel/arch/x86_64/cpu.h"
 #include "kernel/arch/x86_64/smp.h"
 #include "kernel/arch/x86_64/tlb_shootdown.h"

@@ -25,9 +25,8 @@
 #include "kernel/gpu/gpu_syscalls.h"
 #include "kernel/ipc/sysvipc.h"
 #include "kernel/net/socket.h"
-#include "kernel/arch/x86_64/paging.h"
+#include "kernel/arch/arch.h"        /* paging.h + irqflags.h (forwarded) */
 #include "kernel/arch/x86_64/cpu.h"
-#include "kernel/arch/x86_64/irqflags.h"
 #include "kernel/arch/x86_64/smp.h"
 #include "kernel/arch/x86_64/lapic.h"
 #include "kernel/fs/vfs.h"      /* fdtab_alloc (per-thread FD table) */

@@ -2,6 +2,130 @@
 
 All notable changes to AuraLite OS. Dates are ISO 8601 (Europe/Moscow local).
 
+## [G1a/G1b regression fixes — glibc mmap flags, stale tests, ratchets] 2026-12-04
+
+### Fixed
+- **Dynamically linked glibc programs could not start** ("failed to map segment
+  from shared object", `test_lx_lua`): G1a (`000a250`) made `syscall_mmap`
+  reject every flag outside SHARED/PRIVATE/FIXED/ANONYMOUS/POPULATE, and ld.so
+  maps each DSO with `MAP_PRIVATE|MAP_DENYWRITE`. The Linux hint flags with no
+  effect on lazy VMAs (DENYWRITE, EXECUTABLE, NORESERVE, NONBLOCK, STACK) are
+  accepted again; flags with unimplemented semantics stay refused.
+  `MAP_POPULATE` moves to Linux's `0x8000` (it was `0x4000`, Linux's
+  MAP_NORESERVE), matching the LX identity row's "same MAP_x values" claim.
+- `tests/unit/test_mprotect.c` ported to the G1b API (`vma_t **list_head`,
+  `paging_protect`), plus split, transactional-OOM, COW, shared-file and
+  no-shootdown cases (also clean under ASan/LSan).
+- `tests/unit/test_page_cache.c` links again: counting `vfs_ofd_get/put` stubs
+  that also assert the OFD is pinned across writeback and unpinned on every path.
+- Width ratchet back to 69: `process.c`/`thread.c` take `paging.h`/`irqflags.h`
+  through `kernel/arch/arch.h` (x86_64 code byte-identical); the casts pin is
+  re-tightened 449 → 447 (G1b paid 2 without moving it).
+- Residue ratchet: `GUIMODERN_PLAN.md 2 → 4` registered with its ledger note
+  (G1b.4/G1b.5 deferrals + one IPC_RMID false positive).
+- `test_smp`: gate on the `[smp] PASS:` receipt with a 45 s budget instead of a
+  6 s sleep inside 15 s (TCG on 2 vCPUs reaches the prompt at ~24 s).
+  `tests/integration/lib/lib.sh` gains `IL_TIMEOUT_SCALE` (default 1).
+- Dead `shared_file` local removed from `syscall_munmap` (build warning).
+
+## [FSMODERN M6ap — fail-closed namespace mutations] 2026-12-02
+
+Base `b0f726f` plus the delivered M6ao, shipped as one cumulative patch because
+ao is not upstream yet. No GUI/MM/arch/driver edits, no commit or push.
+Closes the fail-opens that M6ao left behind in the mutation path:
+`tree_lookup_found()` now separates "key absent" from "block unreadable" and
+`dir_slot()` uses it, so an unreadable leaf is an error instead of a free name;
+`inode_get()` requires exactly `INODE_REC_SIZE`, so a short record can no longer
+leave the caller's tail uninitialised for "is this a directory?" decisions;
+`btrfs_rmdir()` uses the checked bounded enumeration with a new `count_children`
+callback (record size, name length, inode, type, tombstones skipped) and
+returns `-EIO` on a scan failure, `-ENOTEMPTY` when the directory really has
+children; `inode_update()` results are checked in unlink/rmdir/link/settimes.
+The swallowing `tree_visit_node`/`tree_visit` and `count_dir_children` are
+deleted (rmdir was the last caller); diagnostic `tree_stats` stays best-effort.
+
+Behaviour change: non-empty rmdir now reports `-ENOTEMPTY` instead of the
+generic `-1` (which the VFS mapped to `-ENOENT`); nothing in-tree asserted the
+old errno. Non-claims: no rollback/atomicity — a reported error may still leave
+the name removed, both rename names present, or a stale link count/timestamp;
+the emptiness scan validates only blocks reachable from that directory (not a
+fsck, no global uniqueness/overlap/separator proof, deep/cyclic chains only
+bounded); raw namespace/attribute mutations and bypassing lookups still require
+external serialisation and the admission gate is unchanged. Other drivers
+untouched; no speed/fairness/POSIX-errno-audit claim.
+
+New `tests/unit/test_aurafs_namespace_errors.c` (23rd AuraFS suite): 14 shapes,
+112 checked cases, 92 fired faults and 12 permitted post-publication partial
+removals over legacy+v2 sweeps of rmdir (non-empty and empty), unlink and
+rename, a `kmalloc` failure, hostile short/tiny/mistyped inode records, hostile
+short/inconsistent dir records, tombstone-is-not-a-child and quiet retries,
+with the root/append cursor asserted unchanged whenever the operation refuses.
+Baseline plus six controls abort on intended assertions (never time out).
+
+Validation:23 FS unit +23 ASan/UBSan PASS, M5 host PASS, ISO PASS, QEMU
+filesystem cases btrfs31/31, aurafs_fd38/38, aurafs_dual19/19,
+data_volume9/9 all PASS (the `-ENOTEMPTY` change disturbed no guest receipt).
+`make -k test-unit` exits2 at the same two INHERITED upstream build failures
+(page_cache undefined vfs_ofd_get/put, mprotect stale API), both reproduced on
+clean b0; excluding only those two, 235/235 unit binaries pass. Plan
+check+selftest8/8, registry249, build hygiene OK, whitespace clean; width
+ratchet 72 vs 69 unchanged on clean b0 (not raised). Production
+vfs.c+btrfs.c freestanding compile8/8 x64/i386/RV64/A64, compile-only, without
+-Werror because btrfs.c has the inherited leaf_rebuild warning on clean b0.
+Evidence `docs/measurements/aurafs-m6ap-namespace-errors-2026-12-02.md`.
+
+## [FSMODERN M6ao — runtime readdir error propagation] 2026-12-02
+
+GitHub atb0f726f (`M6af-M6an update`) already imports the delivered af–an
+series byte-identically, so this is an ao-only increment on that commit: no
+re-application, no GUI/MM/driver edits, no commit or push.
+Readdir stops using the legacy visitor that swallowed `blk_read` failures into
+a zero result. `kernel/fs/btrfs.c` now has a listing-only checked traversal:
+`enum_load` (address/alignment/append-end, header LBA/type, item+pointer
+counts, key order, payload ranges, interior child addresses), `enum_inode`
+(bounded 8-frame lookup on the captured root, exact `INODE_REC_SIZE` or error,
+no fabricated `size=0`) and `enum_walk` (heap node frames, bounded depth and
+steps, "buffer full" vs "error" kept distinct, root/append end captured once).
+`dir_emit` additionally rejects short records, empty/over-long names, embedded
+NUL or `/`, unknown type and inode 0, and skips zero-length collision
+tombstones; `btrfs_readdir_held` now returns `-EIO` on any traversal failure.
+`max<=0`, NULL vnode/output, non-directory, admission/held routing and the
+quiet success ordering are unchanged. Legacy `tree_visit` consumers (rmdir,
+mount auditor) keep their previous behaviour on purpose.
+
+Explicit non-claims: a negative listing may leave an already-copied prefix and
+one partially initialized failing entry (no rollback, no atomic/owner-safe
+output); validation covers only blocks reachable from the listed directory,
+not global separator ranges, unique references, overlap or cross-item type
+consistency; cap-full truncation stops at the next live entry without
+validating it; cycles/over-deep chains are only bounded, not proven absent.
+Raw namespace/attributes and other bypassing lookups, registry/FD/OFD
+unlink-close-reuse and full VFS/OFD/ports/background/scratch lifetime remain
+open. SAME M6, WEAK/reclaim OFF, no auth/EXACT/GC/phase closure.
+
+New `tests/unit/test_aurafs_readdir_errors.c` (in the FS test registry) drives
+real driver/cache/backend for legacy+v2 empty/single/multileaf/cap shapes: 420
+checked faults over every cache-read index, genuine backend root fault, `kmalloc`
+failure, and checksum-valid hostile dir/inode/node/cycle metadata, each
+producing `-EIO` with unchanged root/cursor/writes/flushes and never 0 or size0
+followed by an exact retry. am/an suites that had encoded the swallowed-IO
+convention now assert `-EIO` plus no VFS mount append; comments/receipts
+rewritten. Baseline plus five controls abort on intended assertions (never
+time out).
+
+Validation:22 FS unit +22 ASan/UBSan PASS, M5 host PASS, ISO PASS, QEMU
+filesystem cases btrfs31/31, aurafs_fd38/38, aurafs_dual19/19,
+data_volume9/9 all PASS (perf_smoke52/44 PASS idle; an earlier load-saturated
+run missed its 75 s gate pattern and is recorded, not hidden). `make -k
+test-unit` still exits2 at the INHERITED page_cache (undefined vfs_ofd_get/put)
+and mprotect (stale API) build failures, both reproduced on clean b0; excluding
+only those2, 234/234 unit binaries pass. Plan check+selftest8/8, registry249,
+build hygiene OK, whitespace diff clean; width ratchet 72 vs 69 unchanged on
+clean b0 (not raised). Production vfs.c+btrfs.c freestanding compile8/8
+x64/i386/RV64/A64, compile-only, without -Werror because btrfs.c has an
+inherited leaf_rebuild -Wunused-function warning on clean b0. Evidence
+`docs/measurements/aurafs-m6ao-runtime-readdir-errors-2026-12-02.md`.
+
 ## [G1b.3 — Scheduler and paging address_space migration] (2026-11-30)
 
 ### Changed

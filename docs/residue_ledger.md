@@ -429,3 +429,15 @@ in the pending GUI plan; no existing RES row is closed/reclassified and the
 `tools/residue_baseline.txt` alongside this note, rather than deleting markers
 or bypassing the ratchet. The missing plan pin reproduces on pristine upstream
 9e09e6b before FSMODERN changes; checker and mutation selftest remain enabled.
+
+GUIMODERN G1b.1-3 marker drift (re-registered 2026-12-04): G1b (`b5374f6`,
+PR #27) added two harvested marker lines to `docs/plans/GUIMODERN_PLAN.md`
+without moving the baseline, so `check_residue_claims` reported
+`GUIMODERN_PLAN.md 2 -> 4`. The two lines are (1) §G1b staging: "fork snapshot
+atomicity remains deferred to G1b.4 and SysV SHM attachment ownership remains
+deferred to G1b.5" — real, plan-owned work with named exit stages, not a ledger
+residue; and (2) "Preserve IPC_RMID deferred destruction semantics" — a
+requirement describing System V semantics that matches the `deferr` regex, not
+debt. Neither closes, opens or reclassifies an RES row; the 65-row/class/status
+pins are unchanged. Baseline moved same-commit (GUIMODERN_PLAN.md 2 -> 4); the
+markers were kept rather than reworded to dodge the harvester.

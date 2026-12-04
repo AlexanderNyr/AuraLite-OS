@@ -67,6 +67,22 @@ void kfree(void *p) {
 uint64_t boot_get_hhdm_offset(void) { return (uint64_t)(uintptr_t)backing - 0x1000; }
 void kprintf(const char *fmt, ...) { (void)fmt; }
 
+/* page_cache_flush_range() pins the OFD across writeback (it may yield in
+ * I/O).  Count the pins so the test can check they are held during the
+ * write and balanced on every exit path. */
+static atomic_int ofd_pins;
+static atomic_int ofd_pins_max;
+void vfs_ofd_get(struct ofd *o) {
+    assert(o);
+    int n = atomic_fetch_add(&ofd_pins, 1) + 1;
+    if (n > atomic_load(&ofd_pins_max)) atomic_store(&ofd_pins_max, n);
+}
+void vfs_ofd_put(struct ofd *o) {
+    assert(o);
+    int n = atomic_fetch_sub(&ofd_pins, 1);
+    assert(n > 0);
+}
+
 /* In unit tests <sched.h> already declares POSIX int sched_yield(void).
  * Avoid the kernel void declaration colliding with it. */
 #define __SCHED_YIELD_DECLARED
@@ -95,6 +111,7 @@ static void blocking_fill_fn(uint64_t phys, void *arg) {
 
 static int64_t fake_write(struct vnode *vn, uint64_t off, const void *buf, uint64_t len) {
     (void)vn; (void)off; (void)buf; (void)len;
+    assert(atomic_load(&ofd_pins) > 0);   /* OFD pinned across the write */
     write_calls++;
     return write_ret;
 }
@@ -216,9 +233,29 @@ static void test_flush_keeps_dirty_on_write_failure(void) {
     page_cache_flush(&file);
     assert(write_calls == 1);
     assert(cache_buckets[hash_page(&file, 0)]->dirty == 1);
+    assert(atomic_load(&ofd_pins) == 0);      /* failure path unpins */
     write_ret = 4096;
     page_cache_flush(&file);
     assert(cache_buckets[hash_page(&file, 0)]->dirty == 0);
+    assert(atomic_load(&ofd_pins) == 0);      /* success path unpins */
+    assert(atomic_load(&ofd_pins_max) >= 1);  /* and it was pinned */
+}
+
+static void test_flush_without_write_op_unpins(void) {
+    reset_state();
+    struct vfs_ops ops;
+    struct vnode vn;
+    struct ofd file;
+    memset(&ops, 0, sizeof(ops));
+    memset(&vn, 0, sizeof(vn));
+    memset(&file, 0, sizeof(file));
+    vn.ops = &ops;                            /* no write op */
+    file.vn = &vn;
+    assert(page_cache_flush_range(&file, 0, 0x1000) == -1);
+    assert(atomic_load(&ofd_pins) == 0);
+    assert(page_cache_flush_range(NULL, 0, 0x1000) == -1);
+    assert(page_cache_flush_range(&file, 0x1000, 0x1000) == -1);
+    assert(atomic_load(&ofd_pins) == 0);
 }
 
 int main(void) {
@@ -226,5 +263,6 @@ int main(void) {
     test_get_or_alloc_never_allocates_under_spinlock();
     test_get_or_alloc_waits_for_ready_page();
     test_flush_keeps_dirty_on_write_failure();
+    test_flush_without_write_op_unpins();
     return 0;
 }
