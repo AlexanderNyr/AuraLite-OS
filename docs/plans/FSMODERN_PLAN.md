@@ -942,3 +942,25 @@ validated deep/cyclic chain absence, raw-bypass serialisation, admission for
 raw mutations, `tree_stats` error propagation, other drivers, POSIX errno
 audit, speed/fairness. SAME M6, WEAK/reclaim OFF. Evidence
 `docs/measurements/aurafs-m6ap-namespace-errors-2026-12-02.md`.
+
+## M6aq — checked point lookups, lookup error ≠ absent, insert-only names (2026-12-04)
+
+`node_load` (the M6ao block rules, now shared) validates every level that
+`tree_descend` loads, so point lookups, inserts, batched edits and extent
+lookups no longer index a checksum-valid but hostile block past its 4 KiB
+(host: `doff` SEGV on `e7c020e`); CoW re-parenting reloads are re-checked and
+child-index bounded. The resolver returns an error when `dir_slot` fails instead
+of "absent" (a transient read fault let create/mkdir replace an existing file or
+orphan a subtree), rejects malformed matches and descends only through
+directories. Names are insert-only (`-EEXIST`), link onto an existing name is
+`-EEXIST`, rename onto itself is a no-op (it deleted the file) and decides its
+destination (`-EISDIR`/`-ENOTDIR`/`-ENOTEMPTY`/own-subtree `-EINVAL`, replaced
+file loses a link, interrupted rename converges). Read path requires an exact
+inode record (live + snapshot). Incremental on `e7c020e`.
+
+Not claimed: rollback/atomic namespace edits, global separator/fsck proofs,
+symlink/mount aliasing in the subtree check, reclaim of replaced inodes, POSIX
+errno audit (lookup I/O errors stay generic `-1`), raw-bypass serialisation,
+`tree_stats` error propagation, other drivers, speed (host cost ≈ +2 % on
+resolve+read, noise on mkdir). SAME M6, WEAK/reclaim OFF. Evidence
+`docs/measurements/aurafs-m6aq-lookup-errors-2026-12-04.md`.

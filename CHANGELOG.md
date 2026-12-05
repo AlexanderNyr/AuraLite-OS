@@ -2,6 +2,57 @@
 
 All notable changes to AuraLite OS. Dates are ISO 8601 (Europe/Moscow local).
 
+## [FSMODERN M6aq — checked point lookups, lookup error ≠ absent, insert-only names] 2026-12-04
+
+Incremental on `e7c020e` (which carries M6ao + M6ap). Only `kernel/fs/btrfs.c`
+changes in production.
+
+### Fixed
+- **Point lookups read past the block on checksum-valid hostile metadata.**
+  `tree_descend()` trusted `nslots`/`nptrs`/`doff`/`dsz`; the SHA-256 trailer is
+  unkeyed, so a crafted image re-seals any bytes. One resealed leaf with
+  `doff = 0x7ffff000` crashed `tree_lookup()` (ASan SEGV, host). Every level a
+  lookup, insert, batched edit or extent lookup descends through now goes
+  through `node_load()` — the M6ao readdir rules, shared: bounded/aligned
+  address below the append cursor, self-LBA, type, counts, child pointers, item
+  payload inside the block, ascending keys. CoW re-parenting reloads are
+  re-checked and the remembered child index bounded.
+- **A transient read fault let create/mkdir replace an existing name.**
+  `btrfs_path_resolve_at()` turned a failed `dir_slot()` on the last component
+  into "absent"; create/mkdir then inserted over the live entry (file contents
+  or a whole subtree orphaned). Resolve now returns an error, rejects malformed
+  matches, and descends only through directory entries (`create("file/x")` no
+  longer makes a record under a regular file).
+- **Names were overwrite-on-insert.** `dir_insert()` is insert-only (`-EEXIST`);
+  `link` onto an existing name is `-EEXIST` instead of silently replacing it.
+- **`rename(a, a)` deleted `a`.** Same-entry rename is a POSIX no-op. Rename
+  over another inode refuses file→dir (`-EISDIR`), dir→file (`-ENOTDIR`), a
+  non-empty directory (`-ENOTEMPTY`, checked scan) and a directory into its own
+  subtree (`-EINVAL`); a replaced file loses a link; two names of one inode (an
+  interrupted rename) still converge. Old-name removal failing after
+  publication is `-EIO`.
+- Read path (live and snapshot) requires an exact inode record.
+- `btrfs_path_parent()` removed (no caller left).
+
+### Tests
+- New `tests/unit/test_aurafs_lookup_errors.c`: 9 hostile leaf + 9 hostile node
+  shapes × 8 operations, fault sweeps over create/mkdir/link/rename onto
+  existing names, insert-only/link/rename rules, exact read records. Negative
+  control on `e7c020e`: 6 of 7 sections fail there.
+- `test_aurafs_namespace_errors` `short_inode_record`: a mistyped item now makes
+  the whole leaf invalid for every lookup, so the assertion is "never reported
+  absent" instead of "still resolves" (objects still proven intact after
+  restore).
+- Validation: `make -k test-unit` exit 0; AuraFS suites again under
+  ASan/UBSan; M5 host regression; `make iso`; QEMU `test_btrfs` 31/31,
+  `test_aurafs_fd` 38/38, `test_aurafs_dual` 19/19, `test_data_volume` 9/9.
+
+Not claimed: rollback/atomic namespace edits, global separator/fsck proofs,
+symlink/mount aliasing in the subtree check, reclaim of replaced inodes, POSIX
+errno audit (lookup I/O errors keep the generic `-1`), raw-bypass
+serialisation, speed (host ≈ +2 % on resolve+read). SAME M6, WEAK/reclaim OFF.
+Evidence `docs/measurements/aurafs-m6aq-lookup-errors-2026-12-04.md`.
+
 ## [G1a/G1b regression fixes — glibc mmap flags, stale tests, ratchets] 2026-12-04
 
 ### Fixed

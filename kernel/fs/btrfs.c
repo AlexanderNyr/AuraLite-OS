@@ -475,12 +475,63 @@ static int root_child_for(const uint8_t *root, uint64_t obj, uint32_t typ, uint6
     return best;
 }
 
+/* M6aq: one structural loader for every metadata block a lookup, insert or
+ * listing touches. Checksums prove a block is what was written, not that it
+ * was written sanely: an unkeyed SHA-256 is trivially re-sealed over hostile
+ * bytes. So, per loaded block: address inside [FIRST_FREE, end) and aligned,
+ * self-LBA in the header, BT_ROOT/BT_LEAF only, bounded counts, every child
+ * pointer bounded, every item's data inside the block, strictly ascending keys.
+ * The old point-lookup path trusted nslots/nptrs/doff/dsz and could read far
+ * past the 4 KiB buffer. Does not assert global separator ranges, unique
+ * references or full fsck semantics. (M6ao introduced these rules for readdir
+ * only, as enum_load.) */
+static int node_load(uint64_t lba, uint8_t *blk, uint64_t end) {
+    if (lba < BTRFS_FIRST_FREE || lba % BTRFS_NODE_SIZE ||
+        lba >= end || end - lba < BTRFS_NODE_SIZE || blk_read(lba, blk) != 0 ||
+        r64(blk + 24) != lba) return -1;
+    uint32_t type = r32(blk + 12), n = r32(blk + 32);
+    if (type == BT_ROOT) {
+        if (!n || n > MAX_NODE_PTRS) return -1;
+    } else if (type == BT_LEAF) {
+        if (n > MAX_LEAF_ITEMS) return -1;
+    } else return -1;
+    uint64_t po = 0, pf = 0; uint32_t pt = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t o, off; uint32_t t;
+        if (type == BT_ROOT) {
+            uint64_t child; root_get(blk, (int)i, &o, &t, &off, &child);
+            if (child < BTRFS_FIRST_FREE || child % BTRFS_NODE_SIZE ||
+                child >= end || end - child < BTRFS_NODE_SIZE) return -1;
+        } else {
+            uint32_t dd, ds; leaf_get(blk, (int)i, &o, &t, &off, &dd, &ds);
+            if (dd < 36 + n * 28 || dd > BTRFS_CSUM_OFFSET ||
+                ds > BTRFS_CSUM_OFFSET - dd) return -1;
+        }
+        if (i && key_cmp(po, pt, pf, o, t, off) >= 0) return -1;
+        po = o; pt = t; pf = off;
+    }
+    return 0;
+}
+
+/* Every reachable live or snapshot block was appended below the cursor. */
+static uint64_t tree_end(void) { return bm.next_free_block; }
+
+/* M6aq: CoW re-parenting reloads each interior node of a descended path. The
+ * reload is checked again (the device may return different bytes the second
+ * time) and the remembered child index must still exist in it. */
+static int path_reload(uint64_t lba, uint8_t *blk, int ci) {
+    if (node_load(lba, blk, tree_end()) != 0 || blk_type_hdr(blk) != BT_ROOT ||
+        ci < 0 || ci >= root_nptrs(blk)) return -1;
+    return 0;
+}
+
 static int tree_descend(uint64_t root_lba, uint64_t obj, uint32_t typ, uint64_t off,
                         uint64_t *path_lbas, int *path_ci, int *depth_out, uint8_t *leaf_buf) {
     uint64_t cur = root_lba;
     int depth = 0;
+    uint64_t end = tree_end();
     while (cur) {
-        if (blk_read(cur, leaf_buf) != 0) return -1;
+        if (node_load(cur, leaf_buf, end) != 0) return -1;   /* M6aq */
         if (blk_type_hdr(leaf_buf) == BT_LEAF) {
             *depth_out = depth;
             return 0;
@@ -667,7 +718,7 @@ static int tree_insert(uint64_t root_lba, uint64_t obj, uint32_t typ, uint64_t o
     }
 
     for (int lvl = depth - 1; lvl >= 0; lvl--) {
-        if (blk_read(path_lbas[lvl], bscratch) != 0) return -1;
+        if (path_reload(path_lbas[lvl], bscratch, path_ci[lvl]) != 0) return -1;
         int np = root_nptrs(bscratch);
         int ci = path_ci[lvl];
         static struct root_ptr ptrs[MAX_NODE_PTRS + 2];
@@ -794,7 +845,7 @@ static int tree_insert_many(uint64_t root, const struct tree_edit *edits,
     uint64_t obj = slots[0].obj, off = slots[0].off;
     uint32_t typ = slots[0].typ;
     for (int d = depth - 1; d >= 0; d--) {
-        if (blk_read(path[d], bscratch) != 0) return -1;
+        if (path_reload(path[d], bscratch, ci[d]) != 0) return -1;
         uint8_t *ptr = bscratch + 36 + ci[d] * 32;
         w64(ptr, obj); w64(ptr + 8, off); w32(ptr + 16, typ);
         w64(ptr + 24, child);
@@ -856,7 +907,7 @@ static int tree_remove(uint64_t root_lba, uint64_t obj, uint32_t typ, uint64_t o
 
     uint64_t child_lba = nl;
     for (int lvl = depth - 1; lvl >= 0; lvl--) {
-        if (blk_read(path_lbas[lvl], bscratch) != 0) return -1;
+        if (path_reload(path_lbas[lvl], bscratch, path_ci[lvl]) != 0) return -1;
         int np = root_nptrs(bscratch);
         int ci = path_ci[lvl];
         static struct root_ptr ptrs[MAX_NODE_PTRS];
@@ -918,11 +969,14 @@ static void tree_stats(uint64_t root_lba, int *depth, uint32_t *leaves, uint32_t
  * to be truncated into the caller's buffer, leaving the tail as uninitialised
  * stack -- and namespace mutations then decided "is this a directory?" from
  * those stale bytes. Read errors and short/oversized records fail closed. */
-static int inode_get(uint64_t ino, uint8_t *rec) {
+static int inode_get_at(uint64_t root, uint64_t ino, uint8_t *rec) {
     uint32_t got = 0;
-    if (tree_lookup(bm.tree_root_lba, ino, BTRFS_ITYPE_INODE, 0, rec,
+    if (tree_lookup(root, ino, BTRFS_ITYPE_INODE, 0, rec,
                     INODE_REC_SIZE, &got) != 0) return -1;
     return got == INODE_REC_SIZE ? 0 : -1;
+}
+static int inode_get(uint64_t ino, uint8_t *rec) {
+    return inode_get_at(bm.tree_root_lba, ino, rec);
 }
 static int inode_update(uint64_t ino, const uint8_t *rec) {
     return tree_insert(bm.tree_root_lba, ino, BTRFS_ITYPE_INODE, 0, rec,
@@ -966,8 +1020,12 @@ static int dir_slot(uint64_t root, uint64_t parent, const char *name,
     return -1;
 }
 
-static int dir_insert(uint64_t root, uint64_t parent, const uint8_t *data,
-                      uint32_t size, uint64_t *new_root) {
+/* M6aq: names are insert-only. dir_slot reports an existing equal name, and
+ * the old code then overwrote that record -- create/mkdir/link replaced a
+ * live entry (orphaning a file or a whole subtree) whenever the earlier
+ * existence check had been wrong. Only rename may replace, explicitly. */
+static int dir_put(uint64_t root, uint64_t parent, const uint8_t *data,
+                   uint32_t size, uint64_t *new_root, int replace) {
     char name[BTRFS_MAX_PATH];
     if (size < 16) return -1;
     uint32_t len = r32(data + 12);
@@ -976,7 +1034,12 @@ static int dir_insert(uint64_t root, uint64_t parent, const uint8_t *data,
     uint8_t record[BTRFS_MAX_PATH + 24];
     uint32_t n; uint64_t key; int found;
     if (dir_slot(root, parent, name, record, &n, &key, &found) != 0) return -1;
+    if (found && !replace) return -EEXIST;
     return tree_insert(root, parent, BTRFS_ITYPE_DIR, key, data, size, new_root);
+}
+static int dir_insert(uint64_t root, uint64_t parent, const uint8_t *data,
+                      uint32_t size, uint64_t *new_root) {
+    return dir_put(root, parent, data, size, new_root, 0);
 }
 
 static int dir_remove(uint64_t root, uint64_t parent, const char *name,
@@ -1015,12 +1078,20 @@ static int btrfs_path_resolve_at(uint64_t root, const char *path, uint64_t *out_
         while (*p && *p != '/' && n < (int)sizeof(comp) - 1) comp[n++] = *p++;
         comp[n] = 0;
         while (*p == '/') p++;
-        uint64_t key; int hit;
+        uint64_t key; int hit = 0;
         uint8_t di[BTRFS_MAX_PATH + 24];
         uint32_t sz = 0;
-        if (dir_slot(root, dir_ino, comp, di, &sz, &key, &hit) == 0 && hit) {
+        /* M6aq: a failed directory lookup is an error, never "absent". The
+         * old code fell through to the not-found branch, so a transient read
+         * fault on the last component told create/mkdir the name was free. */
+        if (dir_slot(root, dir_ino, comp, di, &sz, &key, &hit) != 0) return -1;
+        if (hit) {
             uint32_t nl = r32(di + 12);
-            if (nl == (uint32_t)n && memcmp(di + 16, comp, n) == 0) {
+            /* A matched record that is not a well-formed live entry is
+             * corruption, not a vacancy to create over. */
+            if (nl != (uint32_t)n || sz < 16 + (uint32_t)n || !r64(di + 0) ||
+                memcmp(di + 16, comp, n) != 0) return -1;
+            {
                 uint64_t child = r64(di + 0);
                 if (*p == 0) {
                     *out_parent = dir_ino;
@@ -1029,6 +1100,9 @@ static int btrfs_path_resolve_at(uint64_t root, const char *path, uint64_t *out_
                     if (base && bsz) { strncpy(base, comp, bsz - 1); base[bsz-1]=0; }
                     return 0;
                 }
+                /* M6aq: only a directory entry can be descended through;
+                 * "file/x" used to resolve to a free name under a file. */
+                if (r32(di + 8) != BTRFS_FT_DIR) return -1;
                 dir_ino = child;
                 continue;
             }
@@ -1049,42 +1123,6 @@ static int btrfs_path_resolve(const char *path, uint64_t *out_parent,
                               uint64_t *out_ino, int *found, char *base, int bsz) {
     return btrfs_path_resolve_at(bm.tree_root_lba, path, out_parent, out_ino,
                                   found, base, bsz);
-}
-
-/* Parent dir + basename of a path whose final component may not exist. */
-static int btrfs_path_parent(const char *path, uint64_t *out_parent,
-                             char *out_base, int bsz) {
-    while (*path == '/') path++;
-    if (!*path) return -1;
-    char tmp[BTRFS_MAX_DEPTH][BTRFS_MAX_PATH];
-    int ncomp = 0;
-    const char *p = path;
-    char comp[BTRFS_MAX_PATH];
-    while (*p) {
-        int n = 0;
-        while (*p && *p != '/' && n < (int)sizeof(comp) - 1) comp[n++] = *p++;
-        comp[n] = 0;
-        if (ncomp < BTRFS_MAX_DEPTH) memcpy(tmp[ncomp], comp, n + 1);
-        ncomp++;
-        while (*p == '/') p++;
-    }
-    if (ncomp < 1) return -1;
-    if (out_base && bsz) { strncpy(out_base, tmp[ncomp-1], bsz-1); out_base[bsz-1]=0; }
-    if (ncomp == 1) { *out_parent = BTRFS_ROOT_INO; return 0; }
-    char dirpath[BTRFS_MAX_PATH * BTRFS_MAX_DEPTH + 2];
-    int dlen = 0; dirpath[0] = 0;
-    for (int i = 0; i < ncomp - 1; i++) {
-        dirpath[dlen++] = '/';
-        int clen = (int)strlen(tmp[i]);
-        memcpy(dirpath + dlen, tmp[i], (size_t)clen);
-        dlen += clen;
-    }
-    dirpath[dlen] = 0;
-    uint64_t pn, ino; int found;
-    if (btrfs_path_resolve(dirpath, &pn, &ino, &found, NULL, 0) != 0 || !found)
-        return -1;
-    *out_parent = ino;
-    return 0;
 }
 
 /* ============================================================================
@@ -1247,8 +1285,9 @@ static uint64_t extent_get(uint64_t ino, uint64_t off) {
 static int64_t btrfs_read_at(uint64_t root, uint64_t ino, uint64_t pos,
                             void *buf, uint64_t count) {
     uint8_t rec[INODE_REC_SIZE];
-    if (tree_lookup(root, ino, BTRFS_ITYPE_INODE, 0, rec, sizeof(rec), NULL) != 0)
-        return -1;
+    /* M6aq: exact record, as for namespace edits. A short record used to
+     * leave size/mode as stale stack bytes on the live AND snapshot paths. */
+    if (inode_get_at(root, ino, rec) != 0) return -1;
     if (r64(rec) & 0x4000) return -1;
     uint64_t fsize = r64(rec + 24);
     if (pos >= fsize || !count) return 0;
@@ -1610,39 +1649,10 @@ static int btrfs_truncate_held(struct vnode *vn, uint64_t new_size) {
 
 /* Readdir-only checked traversal. Heap frames bound stack use and work;
  * legacy tree_visit used by rmdir/other callers remains unchanged. */
-/* Local listing metadata bounds for traversal AND inode descent. Does not
- * assert global separator ranges, unique references or full fsck semantics. */
-static int enum_load(uint64_t lba, uint8_t *blk, uint64_t end) {
-    if (lba < BTRFS_FIRST_FREE || lba % BTRFS_NODE_SIZE ||
-        lba >= end || end - lba < BTRFS_NODE_SIZE || blk_read(lba, blk) != 0 ||
-        r64(blk + 24) != lba) return -1;
-    uint32_t type = r32(blk + 12), n = r32(blk + 32);
-    if (type == BT_ROOT) {
-        if (!n || n > MAX_NODE_PTRS) return -1;
-    } else if (type == BT_LEAF) {
-        if (n > MAX_LEAF_ITEMS) return -1;
-    } else return -1;
-    uint64_t po = 0, pf = 0; uint32_t pt = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        uint64_t o, off; uint32_t t;
-        if (type == BT_ROOT) {
-            uint64_t child; root_get(blk, (int)i, &o, &t, &off, &child);
-            if (child < BTRFS_FIRST_FREE || child % BTRFS_NODE_SIZE ||
-                child >= end || end - child < BTRFS_NODE_SIZE) return -1;
-        } else {
-            uint32_t dd, ds; leaf_get(blk, (int)i, &o, &t, &off, &dd, &ds);
-            if (dd < 36 + n * 28 || dd > BTRFS_CSUM_OFFSET ||
-                ds > BTRFS_CSUM_OFFSET - dd) return -1;
-        }
-        if (i && key_cmp(po, pt, pf, o, t, off) >= 0) return -1;
-        po = o; pt = t; pf = off;
-    }
-    return 0;
-}
 static int enum_inode(uint64_t root, uint64_t ino, uint8_t *rec, uint64_t end) {
     uint8_t blk[BTRFS_NODE_SIZE]; uint64_t lba = root;
     for (unsigned depth = 0; depth < BTRFS_MAX_LEVELS; depth++) {
-        if (enum_load(lba, blk, end) != 0) return -1;
+        if (node_load(lba, blk, end) != 0) return -1;
         if (blk_type_hdr(blk) == BT_LEAF) {
             int index = leaf_find(blk, ino, BTRFS_ITYPE_INODE, 0);
             if (index < 0) return -1;
@@ -1668,7 +1678,7 @@ static int enum_walk(uint64_t root, uint64_t ino, uint64_t end, tree_visit_fn em
         if (++steps > AURAFS_MOUNT_MAX_STEPS) goto out;
         struct enum_frame *f = &frames[depth];
         if (load) {
-            if (enum_load(lba, f->blk, end) != 0) goto out;
+            if (node_load(lba, f->blk, end) != 0) goto out;
             f->next = 0; f->type = blk_type_hdr(f->blk);
             f->count = r32(f->blk + 32);
             if (f->type == BT_LEAF) {
@@ -1869,32 +1879,91 @@ static int btrfs_rmdir(void *fs_data, const char *path) {
     return 0;
 }
 
+/* M6aq: does relative path b name a strict descendant of a? Compared by
+ * components with repeated slashes collapsed. Not claimed: aliasing through
+ * symlinks or mounts (directories have no hard links here). */
+static int path_is_strict_prefix(const char *a, const char *b) {
+    while (*a == '/') a++;
+    while (*b == '/') b++;
+    for (;;) {
+        if (!*a) return *b != 0;
+        if (!*b) return 0;
+        while (*a && *a != '/' && *b && *b != '/') {
+            if (*a != *b) return 0;
+            a++; b++;
+        }
+        if ((*a && *a != '/') || (*b && *b != '/')) return 0;
+        while (*a == '/') a++;
+        while (*b == '/') b++;
+    }
+}
+
+/* M6aq rename. Order stays insert-then-remove (a reported failure may leave
+ * both names; a retry converges), but the destination is now decided, not
+ * clobbered:
+ *  - same entry (same parent, same name): POSIX no-op. The old code wrote the
+ *    entry over itself and then removed it -- the file vanished;
+ *  - another name of the same inode (e.g. what an interrupted rename leaves):
+ *    rewritten and the old name removed, link count untouched;
+ *  - a different inode: file over dir -EISDIR, dir over file -ENOTDIR, a
+ *    non-empty dir -ENOTEMPTY (checked scan, -EIO on failure), then replaced
+ *    and its link count dropped (reported, no rollback);
+ *  - a directory into its own subtree: -EINVAL (would detach a cycle).
+ * Not claimed: atomicity, rollback, symlink/mount aliasing in the subtree
+ * check, reclaim of the replaced inode (reclaim stays OFF). */
 static int btrfs_rename(void *fs_data, const char *old_path, const char *new_path) {
     (void)fs_data;
     if (!bm.mounted) return -1;
     uint64_t op, ino; int found; char obase[BTRFS_MAX_PATH] = {0};
     if (btrfs_path_resolve(old_path, &op, &ino, &found, obase, sizeof(obase)) != 0)
         return -1;
-    if (!found) return -1;
-    uint64_t np; char nbase[BTRFS_MAX_PATH] = {0};
-    if (btrfs_path_parent(new_path, &np, nbase, sizeof(nbase)) != 0) return -1;
+    if (!found || ino == BTRFS_ROOT_INO || !obase[0]) return -1;
+    uint64_t np, dino; int dfound; char nbase[BTRFS_MAX_PATH] = {0};
+    if (btrfs_path_resolve(new_path, &np, &dino, &dfound, nbase, sizeof(nbase)) != 0)
+        return -1;
+    if (!nbase[0]) return -1;
+    if (dfound && np == op && strcmp(nbase, obase) == 0) return 0;
 
     uint8_t rec[INODE_REC_SIZE];
     if (inode_get(ino, rec) != 0) return -1;
-    int dtype = (r64(rec + 0) & 0x4000) ? BTRFS_FT_DIR : BTRFS_FT_REG;
+    int is_dir = (r64(rec + 0) & 0x4000) != 0;
+    if (is_dir && path_is_strict_prefix(old_path, new_path)) return -EINVAL;
+
+    uint8_t drec[INODE_REC_SIZE];
+    int replace_other = dfound && dino != ino;
+    if (replace_other) {
+        if (dino == BTRFS_ROOT_INO) return -1;
+        if (inode_get(dino, drec) != 0) return -1;
+        int ddir = (r64(drec + 0) & 0x4000) != 0;
+        if (is_dir && !ddir) return -ENOTDIR;
+        if (!is_dir && ddir) return -EISDIR;
+        if (ddir) {
+            struct enum_children kids = {0};
+            if (enum_walk(bm.tree_root_lba, dino, bm.next_free_block,
+                          count_children, &kids) != 0) return -EIO;
+            if (kids.live) return -ENOTEMPTY;
+        }
+    }
 
     int n = (int)strlen(nbase);
     uint8_t di[BTRFS_MAX_PATH + 24];
-    w64(di + 0, ino); w32(di + 8, (uint32_t)dtype); w32(di + 12, (uint32_t)n);
+    w64(di + 0, ino); w32(di + 8, is_dir ? BTRFS_FT_DIR : BTRFS_FT_REG);
+    w32(di + 12, (uint32_t)n);
     memcpy(di + 16, nbase, (size_t)n);
     uint64_t nr;
-    if (dir_insert(bm.tree_root_lba, np, di, (uint32_t)(16 + n), &nr) != 0)
+    if (dir_put(bm.tree_root_lba, np, di, (uint32_t)(16 + n), &nr, dfound) != 0)
         return -1;
     bm.tree_root_lba = nr;
+    bv_evict(new_path);
     if (dir_remove(bm.tree_root_lba, op, obase, &nr) != 0)
-        return -1;
+        return -EIO;                       /* both names may remain; retry converges */
     bm.tree_root_lba = nr;
     bv_evict(old_path);
+    if (replace_other) {
+        uint64_t links = r64(drec + 32);
+        w64(drec + 32, (r64(drec + 0) & 0x4000) ? 0 : (links > 1 ? links - 1 : 0));
+        if (inode_update(dino, drec) != 0) return -EIO;   /* reported, no rollback */
+    }
     kprintf("[btrfs] rename: '%s' -> '%s'\n", old_path, new_path);
     return 0;
 }
@@ -1905,8 +1974,12 @@ static int btrfs_link(void *fs_data, const char *old_path, const char *new_path)
     uint64_t op, ino; int found;
     if (btrfs_path_resolve(old_path, &op, &ino, &found, NULL, 0) != 0 || !found)
         return -1;
-    uint64_t np; char nbase[BTRFS_MAX_PATH] = {0};
-    if (btrfs_path_parent(new_path, &np, nbase, sizeof(nbase)) != 0) return -1;
+    /* M6aq: an existing destination is -EEXIST, never silently replaced. */
+    uint64_t np, dino; int dfound; char nbase[BTRFS_MAX_PATH] = {0};
+    if (btrfs_path_resolve(new_path, &np, &dino, &dfound, nbase, sizeof(nbase)) != 0)
+        return -1;
+    if (dfound) return -EEXIST;
+    if (!nbase[0]) return -1;
 
     uint8_t rec[INODE_REC_SIZE];
     if (inode_get(ino, rec) != 0) return -1;

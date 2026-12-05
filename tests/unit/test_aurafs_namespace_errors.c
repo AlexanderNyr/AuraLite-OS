@@ -25,6 +25,15 @@ static int exists(const char *path) {
     if (btrfs_path_resolve(path, &parent, &ino, &found, NULL, 0) != 0) return 0;
     return found;
 }
+/* M6aq: since lookups use the checked descent, damage that makes a leaf
+ * structurally invalid (e.g. a mistyped item breaks key order) is refused for
+ * every lookup through it. The invariant is "never reported absent": either
+ * still resolvable or an honest error, never a vacancy. */
+static int not_absent(const char *path) {
+    uint64_t parent, ino; int found = 0;
+    if (btrfs_path_resolve(path, &parent, &ino, &found, NULL, 0) != 0) return 1;
+    return found;
+}
 static unsigned pre_reads(const char *path) {
     uint64_t parent, ino; int found; uint8_t rec[INODE_REC_SIZE];
     read_calls = 0;
@@ -211,10 +220,10 @@ static void short_inode_record(int dual) {
             bc_init();          /* the block-device cache still holds the old leaf */
             if (t == 0) {
                 assert(btrfs_unlink(NULL, "solo") != 0);
-                assert(exists("solo"));
+                assert(not_absent("solo"));
             } else {
                 assert(btrfs_rmdir(NULL, "dir") != 0);
-                assert(exists("dir") && exists("dir/f"));
+                assert(not_absent("dir") && not_absent("dir/f"));
             }
             quiet(); checked++;
             memcpy(disk + leaf, save, sizeof(save)); bc_init();

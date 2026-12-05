@@ -1037,3 +1037,19 @@ and need external serialisation. Host 14 shapes/112 checks/92 fired faults +
 baseline and six controls; 23 FS suites + 23 sanitizer runs. SAME M6,
 WEAK/reclaim OFF. Evidence:
 `docs/measurements/aurafs-m6ap-namespace-errors-2026-12-02.md`.
+
+## M6aq — checked point lookups, lookup error ≠ absent (2026-12-04)
+
+Every block a point lookup, insert, batched edit or extent lookup descends
+through is validated by `node_load` (address/alignment/self-LBA/type/count/
+child bounds/item payload/key order — the M6ao rules, now shared with readdir);
+re-parenting reloads are re-checked. Resolve failures are errors, never a free
+name; names are insert-only; link onto an existing name is `-EEXIST`; rename
+onto itself is a no-op and refuses type mismatches, non-empty directories and
+its own subtree; the read path requires an exact inode record. Host: 9 hostile
+leaf + 9 hostile node shapes × 8 operations, fault sweeps over create/mkdir/
+link/rename, negative control on `e7c020e` (6/7 sections detect). Cost on host
+≈ +2 % resolve+read, mkdir within noise — not a speed claim. No rollback, no
+fsck/separator proof, no symlink/mount aliasing check, no reclaim, generic `-1`
+errno for lookup I/O errors. SAME M6, WEAK/reclaim OFF. Evidence:
+`docs/measurements/aurafs-m6aq-lookup-errors-2026-12-04.md`.
