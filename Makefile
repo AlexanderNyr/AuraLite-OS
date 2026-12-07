@@ -3938,6 +3938,13 @@ lx-payload: $(LX_HELLO_BIN) $(LX_BUSYBOX_BIN) $(LX_DYN_HELLO_BIN) $(LX_LUA_BIN)
 # instead of a vacuous gate.  The stamp depends on the Makefile so a
 # changed URL/hash re-verifies even when a placeholder file exists.
 LX_BUSYBOX_URL := https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox
+# busybox.net is not always reachable from GitHub-hosted runners (run #534:
+# 11 of 20 jobs died on "curl: (28) Failed to connect to busybox.net port 443
+# after 136503 ms").  The download is pinned by SHA-256, so any copy of the
+# same bytes is equally good: try the upstream URL, then the Internet
+# Archive's raw snapshot of it (measured byte-identical, 2026-12-07).
+LX_BUSYBOX_MIRRORS := $(LX_BUSYBOX_URL) \
+    https://web.archive.org/web/2024id_/$(LX_BUSYBOX_URL)
 LX_BUSYBOX_SHA := 6e123e7f3202a8c1e9b1f94d8941580a25135382b99e8d3e34fb858bba311348
 LX_BUSYBOX_BIN := $(BUILD_DIR)/user/lx_busybox
 LX_BUSYBOX_STAMP := $(BUILD_DIR)/user/.lx_busybox-ok
@@ -3947,16 +3954,26 @@ $(LX_BUSYBOX_STAMP): Makefile
 	@if [ -s "$(LX_BUSYBOX_BIN)" ] && \
 	    echo "$(LX_BUSYBOX_SHA)  $(LX_BUSYBOX_BIN)" | sha256sum -c --status >/dev/null 2>&1; then \
 	    :; \
-	elif command -v curl >/dev/null 2>&1; then \
-	    curl -fsSL "$(LX_BUSYBOX_URL)" -o $(LX_BUSYBOX_BIN); \
-	elif command -v wget >/dev/null 2>&1; then \
-	    wget -q -O $(LX_BUSYBOX_BIN) "$(LX_BUSYBOX_URL)"; \
+	elif command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then \
+	    for u in $(LX_BUSYBOX_MIRRORS); do \
+	        rm -f $(LX_BUSYBOX_BIN); \
+	        if command -v curl >/dev/null 2>&1; then \
+	            curl -fsSL --connect-timeout 20 --max-time 120 --retry 2 --retry-delay 5 \
+	                 "$$u" -o $(LX_BUSYBOX_BIN) || true; \
+	        else \
+	            wget -q -T 20 -t 2 -O $(LX_BUSYBOX_BIN) "$$u" || true; \
+	        fi; \
+	        if echo "$(LX_BUSYBOX_SHA)  $(LX_BUSYBOX_BIN)" | sha256sum -c --status >/dev/null 2>&1; then \
+	            echo "  [lx] busybox fetched from $$u"; break; \
+	        fi; \
+	        echo "  [lx] busybox fetch from $$u failed; trying the next source"; \
+	    done; \
 	else \
 	    echo "  [lx] skipping busybox (no curl/wget to fetch it)"; \
 	    : > $(LX_BUSYBOX_BIN); \
 	fi
 	@if ! echo "$(LX_BUSYBOX_SHA)  $(LX_BUSYBOX_BIN)" | sha256sum -c --status >/dev/null 2>&1; then \
-	    echo "  [lx] busybox fetch failed or SHA-256 mismatch: $(LX_BUSYBOX_URL)"; \
+	    echo "  [lx] busybox fetch failed or SHA-256 mismatch (all sources): $(LX_BUSYBOX_URL)"; \
 	    : > $(LX_BUSYBOX_BIN); \
 	fi
 	@touch $@
