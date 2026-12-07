@@ -40,14 +40,20 @@ struct tty;   /* kernel/tty/tty.h — controlling terminal */
 
 /* W32A-14: thread-group shared program break (see tcb::sh_brk).  A whole
  * thread group reads and advances ONE cell so a worker's sbrk() is visible
- * to its peers and survives the worker's exit.  `lock` serialises brk
- * syscalls from different threads of the group on SMP (the lab boots -smp 2);
- * it is only ever taken by the two brk syscall arms, never nested. */
+ * to its peers and survives the worker's exit.  The global group lock below
+ * protects lazy publication of tcb::sh_brk and the cell's TCB reference count;
+ * the per-cell lock serialises brk syscalls and fork's PTE/brk snapshot. */
 struct sh_brk {
     uint64_t   brk;             /* authoritative break for the whole group */
-    int        refs;            /* number of live threads sharing this cell */
+    int        refs;            /* protected by sh_brk_group_lock */
     spinlock_t lock;
 };
+
+/* Serialises first CLONE_VM publication of a group's shared break cell with
+ * fork snapshot acquisition and final TCB reference drops.  Lock order is
+ * group lock -> optional sh_brk::lock; never acquire the group lock while
+ * already holding a cell lock. */
+extern spinlock_t sh_brk_group_lock;
 
 struct fdtab;
 
@@ -237,8 +243,7 @@ typedef struct tcb {
     /* ---- P10: working directory ---- */
     char cwd[VFS_PATH_MAX];
 
-    /* ---- Q14: System V IPC per-process state ---- */
-    struct shm_attach *shm_attachments;  /* attached shm segments (va, shmid) */
+    /* ---- Q14: System V IPC per-thread state ---- */
     struct sem_undo   *sem_undo_list;    /* SEM_UNDO records applied at exit */
 
     /* ---- SMP step 3.2: context-switch parking flag ----

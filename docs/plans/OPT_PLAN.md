@@ -665,19 +665,30 @@ diverged from the spec above, for a reason worth the record.
 
 **Objective:** stop reloading CR3 on every CPU for every unmap (Fact 4).
 
-**The divergence: no acknowledgements.**  The spec sketched a mailbox
+**The initial divergence: no acknowledgements in the ordinary range-shootdown path.**  The spec sketched a mailbox
 the sender fills before the IPI — implied ack semantics.  Measured
 against the tree: `paging_unmap()` sends while holding `vm_lock`
 (irqsave).  A sender waiting under `vm_lock` for an ack from a CPU that
 is itself spinning on `vm_lock` with interrupts off is not a hazard, it
-is a guaranteed deadlock.  So the protocol is **fire-and-forget with a
-degradation rule**: per-target mailboxes carry `{seq, cr3, va, npages}`;
-fixed-vector IPIs collapse in the LAPIC (one pending bit per vector), so
-a handler that observes `seq` jump by more than one knows a payload was
-overwritten — and anything a handler cannot reconstruct becomes a FULL
-flush, never something narrower.  Losing a payload can cost performance;
-it cannot cost correctness.  A torn payload read (seq moved during the
-read) degrades the same way.
+is a guaranteed deadlock.  So the ordinary `tlb_shootdown_range()`
+protocol remains **fire-and-forget with a degradation rule**: per-target
+mailboxes carry `{seq, cr3, va, npages}`; fixed-vector IPIs collapse in
+the LAPIC (one pending bit per vector), so a handler that observes `seq`
+jump by more than one knows a payload was overwritten — and anything a
+handler cannot reconstruct becomes a FULL flush, never something
+narrower. Losing a payload can cost performance; it cannot cost
+correctness. A torn payload read (seq moved during the read) degrades
+the same way.
+
+**G1b.4 follow-up (2026-12-07):** this does not make the ordinary
+shootdown path synchronous. A separate `tlb_shootdown_range_sync()`
+barrier is used by the fork-snapshot completion path only after the
+snapshot locks have been released. It waits for per-CPU acknowledgement
+sequences, serializes mailbox payload access, and falls back
+conservatively on sequence gaps; the PCID `NOFLUSH` path also revokes
+the relevant generation on a gap. Thus the original no-wait-under-
+`vm_lock` deadlock constraint remains intact while fork gets an explicit
+remote-invalidation completion point.
 
 Tasks:
 
@@ -736,6 +747,15 @@ scattered + overflow) only ✓; no new stale-TLB faults across the 10×
 the `-smp 4` battery above; `test_boot_to_shell` 17/17;
 `test_perf_smoke` 21/21 with the three counters asserted present;
 `make test-unit` EXIT 0; width-sweep ratchets 359/359. ✓
+
+**Later integration note (2026-12-07):** the O5-era 10/10 battery above
+is a historical result from the earlier test revision. After G1b.4 was
+integrated on the upstream-merged tree, the focused `mmap_shared` run
+reported **7/8**: its shared/private mapping assertions passed, while the
+post-test `MMAP_SHELL_ALIVE` marker was not observed. The separate
+`posix2024_conf` run passed **96/96**, and `smp_procstress` passed **6/6**.
+The shell-marker assertion remains open; this later result is not recorded
+as a new O5 TLB regression.
 
 **Deliverable:** `patches/OPT_O5_tlb.patch`
 

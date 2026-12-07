@@ -591,39 +591,46 @@ uint64_t paging_get_kernel_pml4(void) {
 }
 
 /*
- * Clone all user-space pages from the current address space into a new one.
+ * Clone one address-space snapshot into an already-created child PML4.
  *
- * This is a mark-and-share copy-on-write fork(): page-table pages are copied,
- * but leaf user frames are shared.  Writable leaves are made read-only in BOTH
- * parent and child and tagged PAGE_FLAG_COW; the first user write takes a #PF
- * and paging_handle_cow_fault() performs the real page copy.  Read-only leaves
- * are shared as-is.
+ * This is a mark-and-share copy-on-write operation: page-table pages are
+ * copied, but leaf frames in the user half are shared. Every private mapping
+ * is tagged PAGE_FLAG_COW, including read-only and PROT_NONE mappings, so a
+ * later mprotect(PROT_WRITE) cannot expose a frame still mapped by a sibling
+ * address space. PAGE_FLAG_COW_WRITABLE separately records the mapping's
+ * current write permission. Shared VMAs retain their shared semantics. The
+ * caller holds parent_as' VMA lock while this function runs, so VMA
+ * classification and PTE topology describe the same instant. vm_lock is
+ * acquired inside that outer lock.
+ *
+ * The destination PML4 belongs to the caller and is deliberately retained on
+ * failure.  Its partially populated tree is safe to destroy with
+ * address_space_release(), which also avoids splitting page-table ownership
+ * between this routine and the address_space object.
  */
-uint64_t paging_clone_user_space(void) {
-    uint64_t new_pml4_phys = paging_new_address_space();
-    if (new_pml4_phys == 0) return 0;
-    uint64_t *new_pml4 = phys_to_ptr(new_pml4_phys);
+int paging_clone_user_space_locked(uint64_t child_pml4_phys,
+                                   address_space_t *parent_as,
+                                   int *parent_cow_changed) {
+    if (parent_cow_changed)
+        *parent_cow_changed = 0;
+    if (!child_pml4_phys || !parent_as || !parent_as->pml4_phys ||
+        child_pml4_phys == parent_as->pml4_phys ||
+        (child_pml4_phys & (PAGE_SIZE_BYTES - 1ULL)) != 0)
+        return -1;
 
-    /* SMP safety: this walk reads AND writes the forking thread's own page
-     * tables (marking writable leaves read-only + COW in the parent).  With
-     * CLONE_VM siblings possibly faulting on other CPUs at the same time,
-     * the walk must be atomic against every other page-table mutator
-     * (vm_lock) and against VMA-list edits (the caller's vma_lock) -- so the
-     * VMA_SHARED lookup below cannot be mid-munmap.  Lock order is
-     * vma_lock -> vm_lock, matching the mprotect syscall path. */
-    tcb_t *parent = sched_current();
-    address_space_t *parent_as = parent ? parent->aspace : NULL;
+    uint64_t *new_pml4 = phys_to_ptr(child_pml4_phys);
+    uint64_t *src = phys_to_ptr(parent_as->pml4_phys);
 
-    if (!parent_as) {
-        (void)paging_free_address_space(new_pml4_phys);
-        return 0;
+    /* A fresh PML4 has only the shared kernel half populated.  Refuse to
+     * overwrite an unexpected user tree: that would leak its ownership. */
+    for (int i4 = 0; i4 < PML4_USER_TOP; i4++) {
+        if (new_pml4[i4] & PAGE_FLAG_PRESENT)
+            return -1;
     }
 
-    uint64_t vflags = spinlock_acquire_irqsave(&parent_as->vma_lock);
     uint64_t vmflags = spinlock_acquire_irqsave(&vm_lock);
     int marked_cow = 0;
 
-    uint64_t *src = vmm_current_tables();
     for (int i4 = 0; i4 < PML4_USER_TOP; i4++) {
         if (!(src[i4] & PAGE_FLAG_PRESENT)) continue;
         uint64_t *o_pdpt = phys_to_ptr(src[i4] & PAGE_ADDR_MASK);
@@ -654,7 +661,6 @@ uint64_t paging_clone_user_space(void) {
                 for (int i1 = 0; i1 < 512; i1++) {
                     uint64_t opte = o_pt[i1];
                     if (!(opte & PAGE_FLAG_PRESENT)) continue;
-                    if (!(opte & PAGE_FLAG_USER)) continue;
 
                     uint64_t old_phys = opte & PAGE_ADDR_MASK;
                     uint64_t flags = opte & ~PAGE_ADDR_MASK;
@@ -662,21 +668,38 @@ uint64_t paging_clone_user_space(void) {
                                     ((uint64_t)i3 << 30) |
                                     ((uint64_t)i2 << 21) |
                                     ((uint64_t)i1 << 12);
-                    int is_shared_vma = 0;
-                    if (parent_as) {
-                        vma_t *vma = vma_find(parent_as->vma_list, virt);
-                        is_shared_vma =
-                            (vma && (vma->flags & VMA_SHARED)) ? 1 : 0;
-                    }
+                    vma_t *vma = vma_find(parent_as->vma_list, virt);
+                    int is_shared_vma =
+                        (vma && (vma->flags & VMA_SHARED)) ? 1 : 0;
 
                     if (pmm_inc_frame_ref(old_phys) != 0) goto fail;
 
-                    if (!is_shared_vma && (flags & (PAGE_FLAG_WRITABLE | PAGE_FLAG_COW))) {
+                    if (!is_shared_vma) {
+                        /* Every private mapping must retain COW isolation,
+                         * including a currently read-only or PROT_NONE page:
+                         * a later mprotect(PROT_WRITE) must not expose the
+                         * frame still mapped by the sibling address space.
+                         * VMA permissions are authoritative when metadata
+                         * exists; stack mappings without VMAs use their PTE
+                         * write/COW state as the permission source. */
+                        int may_write = vma
+                            ? ((vma->flags & VMA_WRITE) != 0)
+                            : ((flags & (PAGE_FLAG_WRITABLE |
+                                         PAGE_FLAG_COW_WRITABLE)) != 0);
+
                         flags &= ~PAGE_FLAG_WRITABLE;
                         flags |= PAGE_FLAG_COW;
-                        o_pt[i1] = old_phys | flags;
-                        invlpg(virt);
-                        marked_cow = 1;
+                        if (may_write)
+                            flags |= PAGE_FLAG_COW_WRITABLE;
+                        else
+                            flags &= ~PAGE_FLAG_COW_WRITABLE;
+
+                        uint64_t new_parent_pte = old_phys | flags;
+                        if (new_parent_pte != opte) {
+                            o_pt[i1] = new_parent_pte;
+                            invlpg(virt);
+                            marked_cow = 1;
+                        }
                     }
                     n_pt[i1] = old_phys | flags;
                 }
@@ -684,77 +707,89 @@ uint64_t paging_clone_user_space(void) {
         }
     }
     spinlock_release_irqrestore(&vm_lock, vmflags);
-    if (parent_as)
-        spinlock_release_irqrestore(&parent_as->vma_lock, vflags);
-    /* If we just write-protected the parent's pages for COW, sibling threads
-     * of the parent running on OTHER cpus with this same CR3 may still hold
-     * stale WRITABLE TLB entries -- one stray write through such an entry
-     * would silently bypass COW.  Flush them once, after the whole walk. */
-    if (marked_cow && smp_get_cpu_count() > 1) {
-        /* O5: the write-protected pages are scattered across the whole
-         * parent space — npages 0 requests a full flush, but only on
-         * CPUs actually running the parent's CR3. */
-        tlb_shootdown_range(read_cr3(), 0, 0);
-    }
-    return new_pml4_phys;
+    if (parent_cow_changed)
+        *parent_cow_changed = marked_cow;
+    return 0;
 
 fail:
     spinlock_release_irqrestore(&vm_lock, vmflags);
-    spinlock_release_irqrestore(&parent_as->vma_lock, vflags);
-    (void)paging_free_address_space(new_pml4_phys);
-    return 0;
+    /* A partial clone may already have write-protected parent PTEs.  Report
+     * that fact so do_fork() can flush after dropping sysv/vma/brk locks. */
+    if (parent_cow_changed)
+        *parent_cow_changed = marked_cow;
+    return -1;
 }
 
 int paging_handle_cow_fault(uint64_t fault_addr, uint64_t err_code) {
-    /* COW faults are present write-protection faults.  The U/S bit may be 0
+    /* COW faults are present write-protection faults. The U/S bit may be 0
      * when the kernel writes to a user COW page via copy_to_user(). */
     if ((err_code & 0x3ULL) != 0x3ULL) return 0;
 
     uint64_t virt = fault_addr & ~(PAGE_SIZE_BYTES - 1ULL);
     if (PML4_INDEX(virt) >= PML4_USER_TOP) return 0;
 
-    /* Serialise against concurrent COW resolutions of the SAME pte by a
-     * CLONE_VM sibling on another cpu (and every other table mutator). */
-    uint64_t vf = spinlock_acquire_irqsave(&vm_lock);
+    tcb_t *cur = sched_current();
+    if (!cur || !cur->aspace) return 0;
+    address_space_t *as = cur->aspace;
+
+    /* mprotect and COW resolution use the same order as fault publication:
+     * vma_lock -> vm_lock. This makes VMA permission validation and the PTE
+     * transition one serialized operation relative to mprotect/munmap. */
+    uint64_t as_vf = spinlock_acquire_irqsave(&as->vma_lock);
+    vma_t *vma = vma_find(as->vma_list, virt);
+    if (vma && (!(vma->flags & VMA_WRITE) ||
+                 (vma->flags & VMA_SHARED))) {
+        spinlock_release_irqrestore(&as->vma_lock, as_vf);
+        return 0;
+    }
+
+    /* Serialise against concurrent COW resolutions of the same PTE by a
+     * CLONE_VM sibling on another CPU and every other page-table mutator. */
+    uint64_t vm_vf = spinlock_acquire_irqsave(&vm_lock);
 
     uint64_t *pte = walk_pte(virt, 0);
     if (!pte || !(*pte & PAGE_FLAG_PRESENT) || !(*pte & PAGE_FLAG_USER) ||
-        !(*pte & PAGE_FLAG_COW)) {
-        spinlock_release_irqrestore(&vm_lock, vf);
+        !(*pte & PAGE_FLAG_COW) || !(*pte & PAGE_FLAG_COW_WRITABLE)) {
+        spinlock_release_irqrestore(&vm_lock, vm_vf);
+        spinlock_release_irqrestore(&as->vma_lock, as_vf);
         return 0;
     }
 
     uint64_t old_phys = *pte & PAGE_ADDR_MASK;
-    uint64_t flags = (*pte & ~PAGE_ADDR_MASK) & ~PAGE_FLAG_COW;
+    uint64_t flags = (*pte & ~PAGE_ADDR_MASK) &
+                     ~(PAGE_FLAG_COW | PAGE_FLAG_COW_WRITABLE);
     flags |= PAGE_FLAG_WRITABLE;
 
     uint32_t refs = pmm_get_frame_refcount(old_phys);
     if (refs <= 1) {
         *pte = old_phys | flags;
         invlpg(virt);
-        spinlock_release_irqrestore(&vm_lock, vf);
-        /* Siblings on other cpus (CLONE_VM) may hold stale entries for this
+        spinlock_release_irqrestore(&vm_lock, vm_vf);
+        spinlock_release_irqrestore(&as->vma_lock, as_vf);
+        /* Siblings on other CPUs (CLONE_VM) may hold stale entries for this
          * same CR3: without a shootdown their next write would fault again
          * and, seeing COW already cleared, be misdiagnosed as a real SEGV. */
         if (smp_get_cpu_count() > 1) {
-            tlb_shootdown_range(read_cr3(), virt, 1);   /* O5: precise */
+            tlb_shootdown_range(read_cr3(), virt, 1);
         }
         return 1;
     }
 
     uint64_t new_phys = pmm_alloc_frame();
     if (!new_phys) {
-        spinlock_release_irqrestore(&vm_lock, vf);
+        spinlock_release_irqrestore(&vm_lock, vm_vf);
+        spinlock_release_irqrestore(&as->vma_lock, as_vf);
         return 0;
     }
     memcpy(phys_to_ptr(new_phys), phys_to_ptr(old_phys), PAGE_SIZE_BYTES);
 
     *pte = new_phys | flags;
     invlpg(virt);
-    spinlock_release_irqrestore(&vm_lock, vf);
+    spinlock_release_irqrestore(&vm_lock, vm_vf);
+    spinlock_release_irqrestore(&as->vma_lock, as_vf);
     pmm_free_frame(old_phys); /* drop this address space's reference */
     if (smp_get_cpu_count() > 1) {
-        tlb_shootdown_range(read_cr3(), virt, 1);       /* O5: precise */
+        tlb_shootdown_range(read_cr3(), virt, 1);
     }
     return 1;
 }
@@ -786,8 +821,8 @@ int paging_user_fault_resolved(uint64_t fault_addr, uint64_t err_code) {
     spinlock_release_irqrestore(&vm_lock, vf);
 
     /* Does the installed PTE already permit exactly what faulted? */
-    if ((err_code & 0x2ULL) && !(e & (PAGE_FLAG_WRITABLE | PAGE_FLAG_COW))) {
-        return 0;   /* genuine write to read-only page */
+    if ((err_code & 0x2ULL) && !(e & PAGE_FLAG_WRITABLE)) {
+        return 0;   /* a COW marker is not itself write permission */
     }
     if ((err_code & 0x10ULL) && (e & PAGE_FLAG_NO_EXEC)) {
         return 0;   /* genuine execute of NX page */
@@ -849,10 +884,10 @@ uint64_t paging_free_address_space(uint64_t pml4_phys) {
                 for (int i1 = 0; i1 < 512; i1++) {
                     uint64_t e1 = p1[i1];
                     if (!(e1 & PAGE_FLAG_PRESENT)) continue;
-                    /* Only free pages that are USER-owned.  Defensive: even
-                     * though we are walking the user half, a wild value
-                     * shouldn't trick us into freeing a kernel/HHDM frame. */
-                    if (!(e1 & PAGE_FLAG_USER)) continue;
+                    /* Every present leaf in the user half belongs to this
+                     * address space, including PROT_NONE pages whose leaf
+                     * USER bit is intentionally clear. Kernel/HHDM mappings
+                     * live in the separate upper PML4 half. */
                     uint64_t leaf_phys = e1 & PAGE_ADDR_MASK;
                     pmm_free_frame(leaf_phys);
                     freed++;

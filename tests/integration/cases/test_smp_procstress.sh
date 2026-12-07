@@ -36,6 +36,8 @@ il_assert_grep "$LOG" "SMPSTRESS: O_APPEND .* intact" \
     "O_APPEND appends intact under 4-cpu concurrency"
 il_assert_grep "$LOG" "SMPSTRESS: 100 fork/wait cycles precise" \
     "fork/waitpid churn through the children table"
+il_assert_count "$LOG" "\[proc\] fork: preparing snapshot" 100 \
+    "at least 100 fork attempts entered the snapshot transaction under SMP"
 il_assert_grep "$LOG" "SMPSTRESS: 8 x 10 signal deliveries counted" \
     "sig_pending deliveries counted under storm"
 il_assert_grep "$LOG" "SMPSTRESS PASS" "overall stress gate"

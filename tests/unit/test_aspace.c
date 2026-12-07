@@ -366,6 +366,22 @@ static void test_independent_vma_metadata_and_shared_aliasing(void) {
     CHECK(parent.shm_attachments == NULL);
     CHECK(child.shm_attachments == NULL);
 
+    /* SHM attachment ownership follows the address-space object: every
+     * CLONE_VM TCB sees the same list head, while a fork-created object has
+     * independent storage. The host test checks the ownership shape only;
+     * sysv_lock serialization and real nattch accounting are kernel/QEMU
+     * responsibilities. */
+    struct shm_attach *parent_attach_token =
+        (struct shm_attach *)(void *)&parent_first;
+    struct shm_attach *child_attach_token =
+        (struct shm_attach *)(void *)&child_first;
+    parent.shm_attachments = parent_attach_token;
+    child.shm_attachments = child_attach_token;
+    CHECK(worker_as->shm_attachments == parent_attach_token);
+    CHECK(leader_as->shm_attachments == parent_attach_token);
+    CHECK(child.shm_attachments == child_attach_token);
+    CHECK(parent.shm_attachments != child.shm_attachments);
+
     test_lock(&parent.vma_lock);
     parent_first.va_end = USER_MMAP_BASE + 0x3000;
     parent.mmap_next += 0x1000;

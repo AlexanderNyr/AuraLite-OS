@@ -37,6 +37,10 @@ extern void context_switch(tcb_t *old, tcb_t *new);
 
 static uint64_t next_tid = 1;
 
+/* Protects lazy sh_brk publication and the per-TCB reference count.  The
+ * separate sh_brk::lock protects the break value and page mappings. */
+spinlock_t sh_brk_group_lock = SPINLOCK_UNLOCKED;
+
 /* SELFHOST SH5c: the stack geometry (SLOT_SIZE / REGION_BASE / MAX_SLOTS /
  * REGION_END) lives in kernel/proc/thread_stack.h -- tss.c derives its IST
  * region base from REGION_END, so the old "hardcode 128 slots * 24 KiB"
@@ -870,15 +874,21 @@ void thread_reap_zombies(void) {
                 (unsigned long long)reaped_frames,
                 (unsigned long long)zrefs_after);
         thread_free_kernel_stack(z);
-        /* W32A-14: drop this thread's reference to the group's shared break
-         * cell; the last member out frees it.  Runs under zombie_lock on the
-         * enqueue side and the reaper is the only freer, so refs-- needs no
-         * extra atomic. */
+        /* W32A-14: drop this TCB's shared-break reference.  The same lock
+         * serialises this decrement with first CLONE_VM publication and fork
+         * acquiring the cell pointer before its PTE/brk snapshot.  Free only
+         * after releasing the lock so the allocator is not nested beneath it. */
+        struct sh_brk *dead_brk = NULL;
+        uint64_t brk_group_flags =
+            spinlock_acquire_irqsave(&sh_brk_group_lock);
         if (z->sh_brk) {
             if (--z->sh_brk->refs == 0)
-                kfree(z->sh_brk);
+                dead_brk = z->sh_brk;
             z->sh_brk = NULL;
         }
+        spinlock_release_irqrestore(&sh_brk_group_lock, brk_group_flags);
+        if (dead_brk)
+            kfree(dead_brk);
         memset(z, 0, sizeof(*z));
         slab_free(tcb_cache, z);
         zombies_reaped++;
@@ -918,7 +928,8 @@ void thread_exit_with_code(int code) {
     gui_cleanup_process(self->id);
     gpu_cleanup_process(self->id);
     socket_close_process(self->id);
-    /* Q14: apply SEM_UNDO records and detach SysV shm segments. */
+    /* Q14: apply this TCB's SEM_UNDO records.  SysV SHM attachments
+     * are owned and released by the shared address_space object. */
     sysvipc_cleanup_process(self);
     close_process_fds(self);
     kprintf("[thread] '%s' (tid %llu) exited (code=%d)\n",

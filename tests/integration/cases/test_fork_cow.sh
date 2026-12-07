@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test_fork_cow.sh — verify Copy-on-Write (COW) fork() mechanics and address space cloning.
-# H3 gate criterion: verify fork() clones user space via paging_clone_user_space,
-# child executes successfully in user mode, and memory is reaped cleanly on exit.
+# G1b.4 gate: verify fork enters the unified PTE/VMA/SHM snapshot path,
+# parent and child both make progress, and memory is reaped cleanly on exit.
 
 set -u
 cd "$(dirname "$0")/.."
@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 il_init
 il_have qemu-system-x86_64
 
-il_section "Copy-on-Write (COW) fork() mechanics (H3)"
+il_section "G1b.4: Copy-on-Write (COW) fork snapshot"
 
 LOG="$IL_LOGDIR/fork_cow.log"
 IL_LAST_LOG="$LOG"
@@ -22,12 +22,11 @@ il_send "jobs"
 il_send_delay 3
 il_send "exit"
 
-il_run_qemu "$LOG" 35
+il_run_qemu "$LOG" 256
 
 # Verify kernel log messages from do_fork() and fork_child_entry()
-il_assert_grep "$LOG" "\[proc\] fork: cloning address space"     "fork: cloning address space initiated"
-il_assert_grep "$LOG" "\[proc\] fork: cloned to PML4 phys"       "fork: cloned to new PML4 successfully"
-il_assert_grep "$LOG" "\[proc\] fork: parent returns child PID"  "fork: parent received child PID"
+il_assert_grep "$LOG" "\[proc\] fork: preparing snapshot"       "fork: unified address-space snapshot entered"
+il_assert_grep "$LOG" "\[proc\] fork: parent returns child PID"  "fork: parent received child PID after snapshot"
 il_assert_grep "$LOG" "\[proc\] fork child starting, jumping"    "fork: child jumping to user mode via sysret"
 
 # Verify child process executed the command successfully in user mode

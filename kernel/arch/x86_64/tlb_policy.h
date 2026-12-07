@@ -7,14 +7,15 @@
  * boundary cases without an SMP machine in the room.
  *
  * The protocol this encodes (see tlb_shootdown.c for the whole story):
- * senders never wait.  Each target CPU owns a mailbox; the sender
- * overwrites it and bumps `seq`.  Fixed-vector IPIs COLLAPSE when they
- * pile up (the LAPIC holds one pending bit per vector), so a handler
- * can observe seq jumping by more than one — in which case an earlier
- * request's payload has been overwritten and the only safe action is a
- * full flush.  A torn read (seq moved while the payload was being read)
- * degrades the same way.  Ranged invalidation is a fast path, full
- * flush is the always-correct fallback — never the other way round.
+ * the asynchronous API never waits; the fork barrier API waits for each
+ * target mailbox's acknowledged sequence. Each target CPU owns a mailbox;
+ * the sender overwrites it and bumps `seq`. Fixed-vector IPIs COLLAPSE when
+ * they pile up (the LAPIC holds one pending bit per vector), so a handler
+ * can observe seq jumping by more than one — an earlier payload has been
+ * overwritten and the only safe action is a full flush. The handler widens
+ * that sequence-gap case to a local broadcast so all overwritten PCID
+ * victims are covered. Ranged invalidation is a fast path; full
+ * flush/broadcast is the always-correct fallback.
  */
 #ifndef AURALITE_ARCH_X86_64_TLB_POLICY_H
 #define AURALITE_ARCH_X86_64_TLB_POLICY_H
@@ -30,6 +31,21 @@ enum tlb_action {
     TLB_ACT_FULL     = 2,   /* reload CR3                                */
 };
 
+/* Sequence arithmetic shared by the handler and host tests.  Unsigned
+ * subtraction makes a single-step transition across UINT64_MAX valid.  The
+ * signed half-range comparison assumes fewer than 2^63 outstanding requests
+ * can exist for one mailbox, which is guaranteed by the single-owner sender
+ * path and bounded interrupt latency. */
+static inline int tlb_policy_sequence_gap(uint64_t seq,
+                                          uint64_t last_handled) {
+    return seq != last_handled && (seq - last_handled) > 1;
+}
+
+static inline int tlb_policy_seq_reached(uint64_t completed,
+                                         uint64_t wanted) {
+    return (int64_t)(completed - wanted) >= 0;
+}
+
 /* Decide from the handler's view: the seq it loaded, the last seq it
  * completed, and the payload's page count.  npages == 0 is the sender's
  * explicit "flush everything for this address space" request. */
@@ -40,7 +56,7 @@ static inline enum tlb_action tlb_policy_decide(uint64_t seq,
     if (seq == last_handled) {
         return TLB_ACT_SPURIOUS;
     }
-    if (seq - last_handled > 1) {
+    if (tlb_policy_sequence_gap(seq, last_handled)) {
         /* A request was overwritten before we saw it: its payload is
          * gone, so nothing narrower than a full flush is sound. */
         return TLB_ACT_FULL;

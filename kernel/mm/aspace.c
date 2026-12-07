@@ -59,7 +59,7 @@ int address_space_init(address_space_t *as, uint64_t pml4_phys) {
     as->vma_lock = (spinlock_t)SPINLOCK_UNLOCKED;
     as->vma_list = NULL;
     as->mmap_next = 0;               /* allocator selects USER_MMAP_BASE */
-    as->shm_attachments = NULL;      /* ownership moves in G1b.5 */
+    as->shm_attachments = NULL;      /* no inherited SysV SHM mappings */
 
     uint64_t irq_flags = aspace_lock();
     as->refs = 1;

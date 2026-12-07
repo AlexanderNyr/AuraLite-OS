@@ -1,6 +1,8 @@
 #ifndef AURALITE_KERNEL_SYSVIPC_H
 #define AURALITE_KERNEL_SYSVIPC_H
 
+struct address_space;
+
 #include <stdint.h>
 #include <stddef.h>
 #include "kernel/proc/thread.h"   /* tcb_t for the teardown hook */
@@ -104,13 +106,31 @@ int64_t sysv_msgrcv(int msqid, void *msgp_user, uint64_t msgsz,
                     int64_t msgtyp, int msgflg);
 int64_t sysv_msgctl(int msqid, int cmd, uint64_t buf_user);
 
-/* Called from thread exit: apply SEM_UNDO records and detach all shm
- * segments attached by the dying process. */
+/* Called from thread exit: apply this TCB's SEM_UNDO records.
+ * SHM attachments follow address_space lifetime instead. */
 void sysvipc_cleanup_process(tcb_t *t);
 
-/* Called from execve: detach all shm segments (POSIX/Linux semantics —
- * attached segments are inherited across fork but detached at exec).
- * SEM_UNDO records are NOT applied here (they survive exec). */
-void sysvipc_shm_detach_all(tcb_t *t);
+/* G1b.4 fork snapshot lock contract (do_fork() takes the outer
+ * sh_brk_group_lock first, then follows this order):
+ *   sysvipc_fork_snapshot_lock()       [sysv_lock]
+ *   parent_as->vma_lock
+ *   optional parent->sh_brk->lock
+ *   paging vm_lock (taken internally by paging_clone_user_space_locked())
+ *
+ * The caller holds the SysV lock until sysvipc_fork_snapshot_unlock().
+ * This keeps SHM attachments and their segment nattch state stable while
+ * PTEs, VMAs and the child attachment records are cloned as one snapshot. */
+uint64_t sysvipc_fork_snapshot_lock(void);
+void sysvipc_fork_snapshot_unlock(uint64_t irq_flags);
+
+/* Caller MUST hold the lock returned by sysvipc_fork_snapshot_lock(). */
+int sysvipc_fork_inherit_locked(struct address_space *parent_as,
+                                struct address_space *child_as);
+
+/* Explicitly detach mappings while the address space is active (exec path). */
+void sysvipc_shm_detach_all(struct address_space *as);
+
+/* Called after the address-space PTE tree has dropped mapping references. */
+void sysvipc_shm_release_aspace(struct address_space *as);
 
 #endif /* AURALITE_KERNEL_SYSVIPC_H */
