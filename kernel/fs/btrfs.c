@@ -2355,11 +2355,57 @@ static int aurafs_load_checkpoint(uint64_t device_bytes) {
 /* Read-only diagnostic, NOT a free-space map or permission to reuse blocks.
  * One byte/block for union roles plus one for each root's DFS state. */
 #define AURAFS_AUDIT_MAX_BLOCKS 262144U
+/* M6ar: routing range a node must honour. root_child_for() sends a key to
+ * child i when sep_i <= key < sep_{i+1}; child 0 also takes every key below
+ * sep_1, so sep_0 is NOT a lower bound and child 0 inherits its parent's lo. */
+struct aurafs_key_bound {
+    uint64_t obj, off;
+    uint32_t typ, set;
+};
 struct aurafs_audit_frame {
     uint64_t lba;
     uint32_t next, count, type;
+    struct aurafs_key_bound lo, hi;   /* lo inclusive, hi exclusive */
     uint8_t bytes[BTRFS_NODE_SIZE];
 };
+static int aurafs_bound_below(const struct aurafs_key_bound *lo, uint64_t obj,
+                              uint32_t typ, uint64_t off) {
+    return lo->set && key_cmp(obj, typ, off, lo->obj, lo->typ, lo->off) < 0;
+}
+static int aurafs_bound_at_or_above(const struct aurafs_key_bound *hi, uint64_t obj,
+                                    uint32_t typ, uint64_t off) {
+    return hi->set && key_cmp(obj, typ, off, hi->obj, hi->typ, hi->off) >= 0;
+}
+/* Called after the node's own ordering checks passed, so checking the first
+ * and last routing keys covers all of them. Returns -1 if a lookup could not
+ * reach some key of this node (misrouted, invisible or duplicate-able item). */
+static int aurafs_audit_range(const struct aurafs_audit_frame *f) {
+    uint64_t o, x; uint32_t t, a, b;
+    if (!f->count) return 0;
+    if (f->type == BT_LEAF) {
+        leaf_get(f->bytes, 0, &o, &t, &x, &a, &b);
+        if (aurafs_bound_below(&f->lo, o, t, x)) return -1;
+        leaf_get(f->bytes, (int)f->count - 1, &o, &t, &x, &a, &b);
+        return aurafs_bound_at_or_above(&f->hi, o, t, x) ? -1 : 0;
+    }
+    if (f->count < 2) return 0;      /* sep_0 does not route */
+    const uint8_t *p = f->bytes + 36 + 32, *q = f->bytes + 36 + (f->count - 1) * 32;
+    if (aurafs_bound_below(&f->lo, r64(p), r32(p + 16), r64(p + 8))) return -1;
+    return aurafs_bound_at_or_above(&f->hi, r64(q), r32(q + 16), r64(q + 8)) ? -1 : 0;
+}
+/* Fill child frame bounds for parent item `item` (parent already verified). */
+static void aurafs_audit_child_bounds(const struct aurafs_audit_frame *parent,
+                                      uint32_t item, struct aurafs_audit_frame *child) {
+    child->lo = parent->lo; child->hi = parent->hi;
+    if (item > 0) {
+        const uint8_t *p = parent->bytes + 36 + item * 32;
+        child->lo = (struct aurafs_key_bound){r64(p), r64(p + 8), r32(p + 16), 1};
+    }
+    if (item + 1 < parent->count) {
+        const uint8_t *q = parent->bytes + 36 + (item + 1) * 32;
+        child->hi = (struct aurafs_key_bound){r64(q), r64(q + 8), r32(q + 16), 1};
+    }
+}
 struct aurafs_audit_work {
     struct aurafs_snapshot roots[AURAFS_MAX_SNAPSHOTS + AURAFS_CHECKPOINT_HISTORY + 2];
     struct aurafs_audit_frame frames[BTRFS_MAX_LEVELS + 1];
@@ -2447,6 +2493,7 @@ static int aurafs_reachability_audit_held(struct aurafs_reachability *report) {
         unsigned depth = 0;
         w->frames[0].lba = w->roots[root].root_lba;
         w->frames[0].next = UINT32_MAX;
+        w->frames[0].lo.set = w->frames[0].hi.set = 0;
         for (;;) {
             if (++steps > 4194304) goto out; /* bounded diagnostic CPU/I/O work */
             struct aurafs_audit_frame *f = &w->frames[depth];
@@ -2471,6 +2518,7 @@ static int aurafs_reachability_audit_held(struct aurafs_reachability *report) {
                                     r64(q), r32(q + 16), r64(q + 8)) >= 0) goto out;
                     }
                 } else goto out;
+                if (aurafs_audit_range(f) != 0) goto out;   /* M6ar */
                 if (!roles[index]) { roles[index] = 1; result.metadata_blocks++; }
                 state[index] = 1; f->next = 0;
             }
@@ -2482,6 +2530,7 @@ static int aurafs_reachability_audit_held(struct aurafs_reachability *report) {
             if (f->type == BT_ROOT) {
                 if (depth == BTRFS_MAX_LEVELS) goto out;
                 uint64_t child = r64(f->bytes + 36 + item * 32 + 24);
+                aurafs_audit_child_bounds(f, item, &w->frames[depth + 1]);
                 depth++;
                 w->frames[depth].lba = child;
                 w->frames[depth].next = UINT32_MAX;
@@ -2543,6 +2592,7 @@ static int aurafs_checkpoint_tree_guard_limited(const uint8_t *sb,
     uint64_t steps = 0;
     int rc = -1;
     w->frames[0].lba = r64(sb + 64); w->frames[0].next = UINT32_MAX;
+    w->frames[0].lo.set = w->frames[0].hi.set = 0;
     for (;;) {
         if (++steps > max_steps || steps > AURAFS_MOUNT_MAX_STEPS) goto out;
         struct aurafs_audit_frame *f = &w->frames[depth];
@@ -2567,6 +2617,7 @@ static int aurafs_checkpoint_tree_guard_limited(const uint8_t *sb,
                                 r64(q), r32(q + 16), r64(q + 8)) >= 0) goto out;
                 }
             } else goto out;
+            if (aurafs_audit_range(f) != 0) goto out;       /* M6ar */
             state[index] = 1; f->next = 0;
         }
         if (f->next == f->count) {
@@ -2578,6 +2629,7 @@ static int aurafs_checkpoint_tree_guard_limited(const uint8_t *sb,
         if (f->type == BT_ROOT) {
             if (depth == BTRFS_MAX_LEVELS) goto out;
             uint64_t child = r64(f->bytes + 36 + item * 32 + 24);
+            aurafs_audit_child_bounds(f, item, &w->frames[depth + 1]);
             depth++;
             w->frames[depth].lba = child; w->frames[depth].next = UINT32_MAX;
         } else {
@@ -2652,7 +2704,12 @@ static int btrfs_init_exclusive(int prefer_port) {
         return -1;
     }
     if (selected > 0) {
-        if (!fs_format_allowed()) return -1;
+        if (!fs_format_allowed()) {
+            /* The refusal is visible on purpose: FSFULL F1's
+             * test_fsformat_knob asserts it (lost in the M6a-M6t rewrite). */
+            kprintf("[btrfs] no AuraFS superblock/checkpoint; format disabled (FS_MOUNT_FORMAT=0)\n");
+            return -1;
+        }
         bm.dual = fs_aurafs_dual_allowed();
         if (format_btrfs() != 0 ||
             aurafs_load_checkpoint(sectors * BLKDEV_SECTOR_SIZE) != 0) return -1;

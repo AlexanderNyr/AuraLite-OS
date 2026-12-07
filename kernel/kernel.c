@@ -908,7 +908,7 @@ void kmain(boot_info_t *boot_info) {
                     dev_f2fs);
         }
     } else {
-        kprintf("[f2fs] no 6th AHCI disk; /f2fs not mounted\n");
+        kprintf("[f2fs] no 7th AHCI disk; /f2fs not mounted\n");
     }
 
     /* F5b: NTFS is the last experimental filesystem.  A single 6-port ICH9

@@ -964,3 +964,27 @@ errno audit (lookup I/O errors stay generic `-1`), raw-bypass serialisation,
 `tree_stats` error propagation, other drivers, speed (host cost ≈ +2 % on
 resolve+read, noise on mkdir). SAME M6, WEAK/reclaim OFF. Evidence
 `docs/measurements/aurafs-m6aq-lookup-errors-2026-12-04.md`.
+
+## M6ar — global separator ranges at mount and in the reachability audit (2026-12-04)
+
+Both full-tree walkers (mandatory v2 mount guard, reachability audit) checked
+key order only inside each node. They now carry each node's routing interval —
+child *i* gets `[sep_i, sep_{i+1})`, child 0 inherits its parent's lower bound
+(`sep_0` does not route), the last child its parent's upper bound — and refuse a
+leaf or interior node whose keys fall outside it. On `5069e16` two
+checksum-valid shapes mounted and silently hid data (an unreachable inode
+record; a key duplicated across leaves); test negative control: all 11
+out-of-range cases accepted. Also restores the `[btrfs] … format disabled
+(FS_MOUNT_FORMAT=0)` refusal line lost in the M6a–M6t rewrite, which
+`test_fsformat_knob` (CI `fs` shard) asserts. The same patch carries the other
+CI fixes found while reproducing the red runs (non-FS, own commits): the f2fs
+harness's missing 7th disk (`7a2e33e`), the 1-CPU boot hang from the IRQs-off
+`wq_wait()` yield-poll (`5ff22a3`; now a block bounded by one tick), and the
+SMAP livelock in `SYS_GETPWENT`/`SYS_GETHOME` under `-cpu max` (`79914a5`).
+Incremental on `5069e16`.
+
+Not claimed: a tree guard for non-dual (v1) mounts (none runs), range re-check
+of a node revisited within one audited root, name/inode/link-count fsck,
+repair, speed (two compares per node, guard time within noise). SAME M6,
+WEAK/reclaim OFF. Evidence
+`docs/measurements/aurafs-m6ar-separator-range-2026-12-04.md`.

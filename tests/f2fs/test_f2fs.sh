@@ -38,19 +38,24 @@ il_have qemu-system-x86_64
 
 il_section "f2fs (full mutation surface + internal fsck + CP validation)"
 
-# 6 AHCI disks: f2fs is the 6th (blkdev 5, /f2fs).  All are fresh so every
-# FS phase formats independently.  D5 must be > ~34 MB: f2fs's backup
-# superblock sits at page 8194 (~33.5 MB), so a 16 MiB disk cannot hold it.
+# 7 AHCI disks: since 7a2e33e put exFAT on blkdev 5, f2fs is the 7th
+# (blkdev 6, /f2fs).  QEMU's `-device ahci` has six ports, so the 7th sits on
+# a second controller (blkdev ids stay sequential, as test_fsformat_knob
+# does it).  All are fresh so every FS phase formats independently.  D6 must
+# be > ~34 MB: f2fs's backup superblock sits at page 8194 (~33.5 MB), so a
+# 16 MiB disk cannot hold it.
 D0="$IL_BUILD/f2fs-d0.img"; D1="$IL_BUILD/f2fs-d1.img"
 D2="$IL_BUILD/f2fs-d2.img"; D3="$IL_BUILD/f2fs-d3.img"
 D4="$IL_BUILD/f2fs-d4.img"; D5="$IL_BUILD/f2fs-d5.img"
-for d in "$D0" "$D1" "$D2" "$D3" "$D4" "$D5"; do rm -f "$d"; done
+D6="$IL_BUILD/f2fs-d6.img"
+for d in "$D0" "$D1" "$D2" "$D3" "$D4" "$D5" "$D6"; do rm -f "$d"; done
 il_make_disk "$D0" 16 "AURALHCI"
 il_make_disk "$D1" 16 "AURALHCI"
 il_make_disk "$D2" 16 "AURALHCI"
 il_make_disk "$D3" 16 "AURALHCI"
 il_make_disk "$D4" 16 "AURALHCI"
-il_make_disk "$D5" 128 "AURALHCI"
+il_make_disk "$D5" 16 "AURALHCI"
+il_make_disk "$D6" 128 "AURALHCI"
 
 QEMU_DISKS=(
     -drive "file=$D0,format=raw,if=none,id=d0" -device "ide-hd,drive=d0,bus=ahci0.0"
@@ -59,6 +64,8 @@ QEMU_DISKS=(
     -drive "file=$D3,format=raw,if=none,id=d3" -device "ide-hd,drive=d3,bus=ahci0.3"
     -drive "file=$D4,format=raw,if=none,id=d4" -device "ide-hd,drive=d4,bus=ahci0.4"
     -drive "file=$D5,format=raw,if=none,id=d5" -device "ide-hd,drive=d5,bus=ahci0.5"
+    -device "ahci,id=ahci1"
+    -drive "file=$D6,format=raw,if=none,id=d6" -device "ide-hd,drive=d6,bus=ahci1.0"
 )
 AHCI_DEV=( -device "ahci,id=ahci0" )
 

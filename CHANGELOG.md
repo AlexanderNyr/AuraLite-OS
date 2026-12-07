@@ -2,6 +2,98 @@
 
 All notable changes to AuraLite OS. Dates are ISO 8601 (Europe/Moscow local).
 
+## [FSMODERN M6ar — global separator ranges at mount and in the reachability audit] 2026-12-04
+
+Incremental on `5069e16` (which carries M6aq). M6ar itself changes only
+`kernel/fs/btrfs.c` in production; the same patch carries the four CI fixes
+below (every GitHub Actions run since 24 Nov was red), each its own commit.
+
+### Fixed
+- **Mount accepted trees whose separators disagree with their leaves.** The
+  mandatory v2 mount guard and the reachability audit checked key order only
+  inside each node. A checksum-valid image (the SHA-256 trailer is unkeyed)
+  with a raised separator or a leaf key moved across one mounted on
+  `5069e16` and silently hid data: an inode record became unreachable (name
+  resolves, lookup fails) or a key existed in two leaves (file data lost).
+  Both walkers now carry each node's routing interval — `[sep_i, sep_{i+1})`,
+  child 0 inheriting its parent's lower bound because `sep_0` does not route —
+  and refuse any leaf or interior node outside it: no publication, no repair,
+  no write.
+
+### Fixed — CI (red since 24 Nov)
+- **`test_fsformat_knob` lost its btrfs refusal line.** The M6a–M6t rewrite of
+  `btrfs_init()` (`f419689`) dropped `[btrfs] … format disabled
+  (FS_MOUNT_FORMAT=0)`; the CI `fs` shard asserts it. Restored as a
+  diagnostic; behaviour unchanged.
+- **`test_f2fs` mounted the wrong disk.** `7a2e33e` (exFAT in the mount ladder)
+  moved f2fs to blkdev 6, but `tests/f2fs/test_f2fs.sh` still attached six
+  disks. The harness now attaches the 7th (128 MB, `ahci1.0`); the kernel's hint
+  says "7th". (CI `fsfull` shard.)
+- **Every 1-CPU boot hung after the compositor started.** `5ff22a3` (CI fix 4)
+  made `wq_wait()` a yield-poll again; the GUI compositor and
+  `bc_writeback_worker` wait under an irqsave lock, so on one CPU they polled
+  with interrupts off, the PIT never fired and kmain never left `r3d_demo`'s
+  50 ms frame sleep (`-cpu max` lane, i386-parity's x86_64 control lane,
+  `IL_SMP=1` cases). `wq_wait()` is now a real block bounded by one timer tick:
+  woken immediately by `wq_wake_*`, otherwise back to re-check within 10 ms
+  (100 Hz PIT), so a missed wake-up costs a tick instead of a hang. The idle
+  shell's busy% went from 6.37 % to 0.00 % (`test_perf_smoke`); merely
+  enabling interrupts in the old poll fixed the hang but read 32.5 %.
+  The caller's IRQ state is restored *before* its lock is retaken:
+  `bc_work_lock` is also taken by the PIT handler, so retaking it with
+  interrupts on would let a tick on the same CPU spin on it forever.
+- **`test_fpu_smp` / `test_aspace_refs` read unwritten results.** libc's
+  `pthread_join()` was a stub (spin 10^6 iterations, return), so fpustress
+  compared a worker's result before the worker had finished
+  (`thread 0 MISMATCH got=0x0`) whenever it started late — likelier once idle
+  CPUs really halt. `pthread_join()` now FUTEX_WAITs on the
+  `CLONE_CHILD_CLEARTID` word the kernel already clears and wakes on exit
+  (`tid_futex` starts at 1; a 64-slot tid→TCB table; unknown tids keep the
+  old bounded spin). `pthread_exit()` publishes its value. `test_fpu_smp`
+  3/3 PASS, was 0/2.
+- **`-cpu max` hung at init's `getpwuid()`.** H0 (`79914a5`) had
+  `SYS_GETPWENT`/`SYS_GETHOME` (and `SYS_KBD_LAYOUT` a1=0) store straight into
+  the user buffer after `validate_user_range()`. With CR4.SMAP on, that store
+  faults, `paging_user_fault_resolved()` sees a present user PTE, calls it a
+  stale TLB and retries forever. The results are now built in a kernel buffer
+  and `copy_to_user()`'d; errno semantics unchanged.
+
+### Added
+- `tests/unit/test_aurafs_separator_range.c` (in `UNIT_TESTS`): every root
+  separator raised/lowered/equal, leaf keys moved across separators,
+  hand-built depth-3 trees with interior separators outside the inherited
+  range, the reachability audit through the cache; legal boundaries and valid
+  depth-3 trees still mount with every file readable. Negative control on
+  `5069e16`: all 11 out-of-range cases accepted (10 shapes mounted, the audit
+  passed the raised separator).
+
+### Not claimed
+- Non-dual (v1) mounts still run no tree guard; no name/inode/link-count fsck;
+  no repair; a node revisited within one audited root is not re-checked; no
+  speed claim.
+
+### Validation
+- `make test-unit` exit 0; new test 10 refused / 7 legal / 4 depth-3 / 1
+  audit, ASan/UBSan clean, negative control 11/11 accepted on `5069e16`;
+  `btrfs.c` freestanding 4/4 arches; host stress 80 000 + raw 60 000 checks,
+  0 violations.
+- QEMU: `x86_cpumax_smoke`, `i386_user_smoke`, `test_fsformat_knob`,
+  `test_f2fs` PASS (all FAIL on `5069e16`); `test_btrfs`, `test_aurafs_fd`,
+  `test_aurafs_dual`, `test_data_volume`, `test_perf_smoke` (idle 0.00 %),
+  `test_bc_writeback`, GUI/3D/SMP/net/selfhost-pipe/home/keymaps cases PASS.
+- `test_dir_scale` stays a pre-existing ratio flake (A/B: 2/3 pass with this
+  `wq_wait`, 1/3 with the old one). Details in the measurement doc.
+- Local CI shards on a 2-vCPU TCG sandbox (no KVM; GitHub runners are
+  faster): `core` 34/41 and `fs` 24/26 before the `pthread_join` fix. Every
+  failure was rerun singly: `test_shell_commands`, `test_syscalls`,
+  `test_metal_null`, `test_tmpfs`, `test_smp_tss`, `test_smp_init_order`
+  PASS with `IL_TIMEOUT_SCALE=3` (they ran out of wall-clock before the
+  boot finished — an equivalent build passed them at scale 1 before the sandbox
+  slowed down); `test_fpu_smp`, `test_aspace_refs` PASS after the
+  `pthread_join` fix (3/3, 1/1); `test_dir_scale` is the ratio flake above.
+  `fsfull`, `net`, `gui` were not rerun in full locally (their FS/GUI/net
+  cases listed above pass); GitHub CI is the authority.
+
 ## [FSMODERN M6aq — checked point lookups, lookup error ≠ absent, insert-only names] 2026-12-04
 
 Incremental on `e7c020e` (which carries M6ao + M6ap). Only `kernel/fs/btrfs.c`

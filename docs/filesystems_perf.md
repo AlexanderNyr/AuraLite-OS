@@ -1053,3 +1053,16 @@ link/rename, negative control on `e7c020e` (6/7 sections detect). Cost on host
 fsck/separator proof, no symlink/mount aliasing check, no reclaim, generic `-1`
 errno for lookup I/O errors. SAME M6, WEAK/reclaim OFF. Evidence:
 `docs/measurements/aurafs-m6aq-lookup-errors-2026-12-04.md`.
+
+## M6ar — separator ranges at mount (2026-12-04)
+
+The v2 mount guard and the reachability audit now prove every node's keys lie
+in the interval its parent routes to it (`root_child_for()` semantics: child 0
+owns everything below `sep_1`, `sep_0` does not route). Host: 10 out-of-range
+checksum-valid shapes refused at mount without writes and the audit refusing a
+raised separator (all 11 accepted on `5069e16`), legal boundary and hand-built depth-3 trees still mount with all
+files readable; 80 000 random-op full-tree checks and 7 813 guard passes on
+driver-written trees, 60 000 depth-3 raw-tree checks, 0 false positives. Cost:
+two key compares per node, guard time within noise — not a speed claim. No v1
+guard, no fsck of names/inodes/links, no repair. SAME M6, WEAK/reclaim OFF.
+Evidence: `docs/measurements/aurafs-m6ar-separator-range-2026-12-04.md`.

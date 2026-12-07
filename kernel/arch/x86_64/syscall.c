@@ -2987,21 +2987,46 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
      * validate_user_range() so a hostile pointer is -EFAULT, not a panic;
      * the packed field format is documented in kernel/fs/home.h and
      * lib/libc/src/pwd.c is the only consumer. */
+    /* The record is formatted into a KERNEL bounce buffer and then
+     * copy_to_user()'d.  validate_user_range() proves the range is mapped
+     * user memory, not that the kernel may store to it: with CR4.SMAP on
+     * (-cpu max, any Broadwell+ host) a plain kernel store to a user page
+     * faults, paging_user_fault_resolved() sees a present+user+writable PTE,
+     * calls it a stale TLB and retries -- forever.  That was the boot hang
+     * at init's getpwuid() under -cpu max (CI qemu-integration cpumax).
+     * Without SMAP the plain store was still unsafe: a sibling thread that
+     * unmaps the buffer between validate and store turns it into a kernel
+     * #PF outside the uaccess fixup window.  The bounce is sized for the
+     * longest record (field maxima from home.h + 6 colons + NUL = 310);
+     * when the caller's buffer is smaller the cap is the caller's length,
+     * so -EINVAL for a too-small buffer is unchanged. */
     case SYS_GETPWENT: {
         if (a3 == 0) return (uint64_t)-EINVAL;
         if (!validate_user_range((void *)(uintptr_t)a2, a3, 1)) {
             return (uint64_t)-EFAULT;
         }
-        return (uint64_t)home_getpwent((uint32_t)a1,
-                                       (char *)(uintptr_t)a2, a3);
+        char rec[384];
+        uint64_t cap = a3 < sizeof(rec) ? a3 : (uint64_t)sizeof(rec);
+        long n = home_getpwent((uint32_t)a1, rec, cap);
+        if (n < 0) return (uint64_t)n;
+        if (copy_to_user((void *)(uintptr_t)a2, rec, (uint64_t)n + 1) != 0) {
+            return (uint64_t)-EFAULT;
+        }
+        return (uint64_t)n;
     }
     case SYS_GETHOME: {
         if (a3 == 0) return (uint64_t)-EINVAL;
         if (!validate_user_range((void *)(uintptr_t)a2, a3, 1)) {
             return (uint64_t)-EFAULT;
         }
-        return (uint64_t)home_getdir((uint32_t)a1,
-                                     (char *)(uintptr_t)a2, a3);
+        char dir[HOME_USER_DIR_MAX + 1];
+        uint64_t cap = a3 < sizeof(dir) ? a3 : (uint64_t)sizeof(dir);
+        long n = home_getdir((uint32_t)a1, dir, cap);
+        if (n < 0) return (uint64_t)n;
+        if (copy_to_user((void *)(uintptr_t)a2, dir, (uint64_t)n + 1) != 0) {
+            return (uint64_t)-EFAULT;
+        }
+        return (uint64_t)n;
     }
     case SYS_F2FS_FSCK: {   /* 602 */
         /* F4: run the internal f2fs structural fsck.  Returns 0 if the
@@ -3023,13 +3048,20 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
         if (a1 == 0) {
             if (!a2 || a3 == 0) return (uint64_t)-EINVAL;
             if (!validate_user_range((void *)(uintptr_t)a2, a3, 1)) return (uint64_t)-EFAULT;
+            /* Same SMAP rule as SYS_GETPWENT: build in a kernel buffer,
+             * copy_to_user() it, never store through a2 directly. */
             const char *nm = keyboard_get_layout();
+            char knm[KBD_LAYOUT_NAME_MAX];
+            uint64_t lim = a3 < sizeof(knm) ? a3 : (uint64_t)sizeof(knm);
             uint64_t len = 0;
-            while (nm[len] && len + 1 < a3) {
-                ((char *)(uintptr_t)a2)[len] = nm[len];
+            while (nm[len] && len + 1 < lim) {
+                knm[len] = nm[len];
                 len++;
             }
-            ((char *)(uintptr_t)a2)[len] = '\0';
+            knm[len] = '\0';
+            if (copy_to_user((void *)(uintptr_t)a2, knm, len + 1) != 0) {
+                return (uint64_t)-EFAULT;
+            }
             return 0;
         }
         if (a1 == 1) {

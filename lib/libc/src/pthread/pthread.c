@@ -37,6 +37,28 @@
 static pthread_key_t next_key = 1;
 static void *key_destructor[64];
 
+/* pthread_t is the kernel tid, so pthread_join() needs a way back to the
+ * joined thread's TCB (where tid_futex lives).  A small fixed table is
+ * enough: a slot is claimed at create time and freed by the join.  If it is
+ * ever full, join falls back to the historical bounded spin. */
+#define PTHREAD_JOIN_SLOTS 64
+static struct {
+    volatile long tid;                 /* 0 = free, -1 = being claimed */
+    struct pthread_tcb *tcb;
+} join_slot[PTHREAD_JOIN_SLOTS];
+
+static int join_slot_claim(void) {
+    for (int i = 0; i < PTHREAD_JOIN_SLOTS; i++)
+        if (__sync_bool_compare_and_swap(&join_slot[i].tid, 0, -1)) return i;
+    return -1;
+}
+
+static int join_slot_find(long tid) {
+    for (int i = 0; i < PTHREAD_JOIN_SLOTS; i++)
+        if (__atomic_load_n(&join_slot[i].tid, __ATOMIC_ACQUIRE) == tid) return i;
+    return -1;
+}
+
 /* First user code the cloned child runs.  The child returns from the
  * clone() syscall with RAX=0 on its bare new stack; the return address
  * consumed by syscall()'s final `ret` is the one pthread_create() seeds
@@ -73,7 +95,9 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
     tcb->retval        = NULL;
     tcb->stack_base    = stack;
     tcb->stack_size    = PTHREAD_STACK_SIZE;
-    tcb->tid_futex     = 0;
+    /* Non-zero until the kernel's CLONE_CHILD_CLEARTID exit path stores 0
+     * and futex-wakes it: that transition is what pthread_join() waits on. */
+    tcb->tid_futex     = 1;
 
     /* The child's user stack starts just BELOW the TCB.  Seed it with a
      * two-qword frame so the child's very first `ret` (the one closing
@@ -93,6 +117,9 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
     long flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
                  CLONE_THREAD | CLONE_SETTLS | CLONE_CHILD_CLEARTID;
 
+    int slot = join_slot_claim();
+    if (slot >= 0) join_slot[slot].tcb = tcb;
+
     long tid = (long)syscall(56, (uint64_t)flags, child_sp,
                              /*ptid*/ 0,
                              /*ctid*/ (uint64_t)&tcb->tid_futex,
@@ -102,27 +129,47 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
      * seeded so that it never executes this comparison.  Negative is an
      * error, positive is the child's tid (parent). */
     if (tid < 0) {
+        if (slot >= 0) __atomic_store_n(&join_slot[slot].tid, 0, __ATOMIC_RELEASE);
         munmap(stack, PTHREAD_STACK_SIZE);
         return EAGAIN;
     }
 
+    if (slot >= 0) __atomic_store_n(&join_slot[slot].tid, tid, __ATOMIC_RELEASE);
     if (thread) *thread = (pthread_t)tid;
     return 0;
 }
 
 int pthread_join(pthread_t thread, void **retval) {
-    (void)thread;
-    /* Without a thread registry keyed by pthread_t we cannot recover the
-     * joined thread's TCB here; a full implementation would look it up and
-     * FUTEX_WAIT on its tid_futex until CLONE_CHILD_CLEARTID zeroes it.
-     * For now, spin-wait cooperatively so the joiner makes progress. */
-    if (retval) *retval = NULL;
-    for (volatile int i = 0; i < 1000000; i++) { }
+    int slot = join_slot_find((long)thread);
+    if (slot < 0) {
+        /* Not created by this pthread_create (or the slot table was full):
+         * keep the historical cooperative spin rather than fail. */
+        if (retval) *retval = NULL;
+        for (volatile int i = 0; i < 1000000; i++) { }
+        return 0;
+    }
+    struct pthread_tcb *tcb = join_slot[slot].tcb;
+
+    /* Wait for the kernel's CLONE_CHILD_CLEARTID store (tid_futex -> 0,
+     * then FUTEX_WAKE).  FUTEX_WAIT returns at once if the word already
+     * changed, so a thread that exited before we got here costs nothing. */
+    for (;;) {
+        int v = __atomic_load_n(&tcb->tid_futex, __ATOMIC_ACQUIRE);
+        if (v == 0) break;
+        syscall(530, (uint64_t)(uintptr_t)&tcb->tid_futex, 0 /*FUTEX_WAIT*/,
+                (uint64_t)(unsigned)v, 0, 0, 0);
+    }
+
+    if (retval) *retval = tcb->retval;
+    __atomic_store_n(&join_slot[slot].tid, 0, __ATOMIC_RELEASE);
     return 0;
 }
 
 void pthread_exit(void *retval) {
-    (void)retval;
+    /* Publish the value for pthread_join() before the kernel clears
+     * tid_futex on the way out. */
+    struct pthread_tcb *me = ptls_self();
+    if (me) me->retval = retval;
     /* SYS_EXIT terminates this task; the kernel performs CLONE_CHILD_CLEARTID
      * (zero *ctid + FUTEX_WAKE) so a joiner can observe completion. */
     _exit(0);
