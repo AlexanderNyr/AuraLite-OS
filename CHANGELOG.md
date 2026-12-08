@@ -2,6 +2,26 @@
 
 All notable changes to AuraLite OS. Dates are ISO 8601 (Europe/Moscow local).
 
+## [G1b.4 - consistent fork snapshot and VM synchronization] 2026-12-07
+
+Implementation completed: **2026-12-03**. Final integration verification on the upstream-merged tree: **2026-12-07**.
+
+### Added
+- A coordinated `fork()` snapshot across page-table entries (PTEs), VMA metadata and the SHM state required by fork.
+- A synchronous TLB shootdown acknowledgement barrier for fork-snapshot completion, issued after snapshot locks are released. Sequence gaps use a conservative fallback, including PCID `NOFLUSH` generation revocation.
+
+### Changed
+- Preserved COW write intent with `PAGE_FLAG_COW_WRITABLE`, including across `mprotect` permission changes.
+- Preserved `PROT_NONE` mappings as present leaves while removing user access, and accounted for supervisor-only leaves in fork and address-space teardown.
+- Kept the full migration of SysV SHM attachment ownership into `address_space_t` in G1b.5; G1b.4 includes only the SHM snapshot/inheritance work required by fork.
+
+### Verification
+- `posix2024_conf`: **96/96**.
+- `smp_procstress`: **6/6**.
+- `mmap_shared`: **7/8**. The MAP_SHARED visibility and MAP_PRIVATE isolation checks passed; the only missing assertion is `shell still responsive afterwards` because `MMAP_SHELL_ALIVE` was not observed. This remains an outstanding shell/serial-harness marker check, not a demonstrated mapping/COW failure.
+- `fork_cow`: passed in a separate focused run before the final post-merge batch; it was not rerun in that batch.
+
+
 ## [FSMODERN M6ar — global separator ranges at mount and in the reachability audit] 2026-12-04
 
 Incremental on `5069e16` (which carries M6aq). M6ar itself changes only

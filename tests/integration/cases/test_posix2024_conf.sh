@@ -242,6 +242,8 @@ il_assert_grep_fixed "$LOG" "CONFORMTEST PASS sysv: shmctl(IPC_STAT) reads metad
 # interleave as a contiguous run, so assert on that instead.
 il_assert_grep_fixed "$LOG" "counter == 400 (no lost increments)" \
     "forked pair reaches exactly 400 protected increments (sem+shm)"
+il_assert_grep "$LOG" "\[proc\] fork: preparing snapshot" \
+    "SysV SHM parent/child workload entered the G1b.4 fork snapshot path"
 il_assert_grep_fixed "$LOG" "CONFORMTEST PASS sysv: msgget(IPC_PRIVATE) creates" \
     "msgget(IPC_PRIVATE) creates a queue"
 il_assert_grep_fixed "$LOG" "CONFORMTEST PASS sysv: msgrcv(typ=0) FIFO returns mtype 1" \

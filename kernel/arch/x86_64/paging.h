@@ -8,6 +8,8 @@
  * this header rather than a second direct arch include. */
 #include "kernel/arch/x86_64/tlb_shootdown.h"
 
+struct address_space;
+
 /* ---- Page-table entry flags (Intel SDM Vol.3, 4.3) ---- */
 #define PAGE_FLAG_PRESENT  (1ULL << 0)   /* bit 0  */
 #define PAGE_FLAG_WRITABLE (1ULL << 1)   /* bit 1  */
@@ -19,9 +21,13 @@
  * PAT on 4 KiB leaves, so PAGE_FLAG_PS is only ever meaningful/tested on
  * PDPT/PD entries. */
 #define PAGE_FLAG_PS       (1ULL << 7)
-/* Software-owned PTE bit.  Hardware ignores bits 9..11 in 4 KiB PTEs; use
- * one to tag read-only mappings that are private and must be copied on write. */
-#define PAGE_FLAG_COW      (1ULL << 9)
+/* Software-owned PTE bits. Hardware ignores bits 9..11 in 4 KiB PTEs.
+ * COW marks a private frame shared by address spaces. COW_WRITABLE records
+ * whether this mapping currently has permission to write; it is meaningful
+ * only while COW is set. Keeping these facts separate is required for
+ * read-only private mappings that become writable through mprotect(). */
+#define PAGE_FLAG_COW          (1ULL << 9)
+#define PAGE_FLAG_COW_WRITABLE (1ULL << 10)
 #define PAGE_FLAG_NO_EXEC  (1ULL << 63)  /* bit 63 (requires EFER.NXE) */
 
 /*
@@ -138,11 +144,22 @@ void paging_cpu_features_init(void);
 /* HW_PLAN H3: remap the framebuffer's HHDM range write-combining. */
 void paging_fb_set_wc(void);
 
-/* Clone all user-space pages from the current address space into a new one.
- * Returns the new PML4 physical address, or 0 on failure. Used by fork(). */
-uint64_t paging_clone_user_space(void);
+/* Clone parent_as's user-half PTE tree into an already-created, empty child
+ * PML4. The caller MUST hold parent_as->vma_lock for the whole snapshot
+ * transaction; this routine takes vm_lock inside it, preserving the
+ * established vma_lock -> vm_lock order. The child root remains owned by
+ * the caller on both success and failure, so address_space_release() can
+ * unwind a partially cloned tree. All private leaves, including read-only
+ * and PROT_NONE pages, are tagged COW; @parent_cow_changed reports any parent
+ * PTE change, including when a later allocation fails. The caller must issue
+ * the parent TLB shootdown only after releasing outer snapshot locks.
+ * Returns 0 on success, -1 on failure. */
+int paging_clone_user_space_locked(uint64_t child_pml4_phys,
+                                   struct address_space *parent_as,
+                                   int *parent_cow_changed);
 
-/* Resolve a user write-protection #PF on a copy-on-write page.
+/* Resolve a write-protection #PF on a private COW page. Both the PTE's
+ * COW_WRITABLE state and the current VMA permissions must allow the write.
  * Returns 1 if handled and execution may resume, 0 otherwise. */
 int paging_handle_cow_fault(uint64_t fault_addr, uint64_t err_code);
 
@@ -153,8 +170,9 @@ int paging_handle_cow_fault(uint64_t fault_addr, uint64_t err_code);
 int paging_user_fault_resolved(uint64_t fault_addr, uint64_t err_code);
 
 /*
- * Free every USER-half page (PML4 entries 0..PML4_USER_TOP-1) referenced
- * from the given PML4: the leaf user data pages, every PT/PD/PDPT table
+ * Free every user-half mapping (PML4 entries 0..PML4_USER_TOP-1) referenced
+ * from the given PML4: all present leaf frames, including supervisor-only
+ * PROT_NONE leaves, every PT/PD/PDPT table
  * backing them, and finally the PML4 frame itself.  The KERNEL half
  * (256..511) is shared across every address space and is left untouched
  * (those frames remain mapped through the kernel's master PML4).

@@ -181,20 +181,17 @@ int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
     for (int s = 0; s < NSIG; s++) child->sig_actions[s] = parent->sig_actions[s];
     child->sig_mask = parent->sig_mask;
     /* W32A-14: the program break is a THREAD-GROUP property, not a
-     * per-thread snapshot.  The old `child->brk = parent->brk` copy gave
-     * the child a private high-water mark: any sbrk() the child performed
-     * never propagated back, and after the child exited, the parent's
-     * stale brk made its next sbrk(0) hand out memory the child had
-     * already allocated — observed live as 7zFM's CAgentFolder 320-byte
-     * block at 0x41e0f020 (allocated by the archive-open thread) being
-     * re-issued to the main thread as a 46-byte UString buffer, the second
-     * vtable call then faulting GP#0 in GetArcProp.  Lazily create one
-     * shared, refcounted cell per group; every member's brk syscall then
-     * reads and advances the same value.  We run with interrupts off
-     * (FIX_R3 section above), so the create/refs++ pair is atomic. */
+     * per-thread snapshot.  Serialize lazy publication and refs across CPUs:
+     * fork must not observe NULL just as the first CLONE_VM thread creates
+     * the shared cell.  The per-cell lock remains the authority for brk value
+     * updates; this group lock only protects the pointer and TCB refs. */
+    uint64_t brk_group_flags =
+        spinlock_acquire_irqsave(&sh_brk_group_lock);
     if (!parent->sh_brk) {
         parent->sh_brk = kmalloc(sizeof(struct sh_brk));
         if (!parent->sh_brk) {
+            spinlock_release_irqrestore(&sh_brk_group_lock,
+                                        brk_group_flags);
             address_space_t *dead_as = child->aspace;
             child->aspace = NULL;
             (void)address_space_release(dead_as, NULL);
@@ -213,7 +210,11 @@ int64_t do_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
     }
     child->sh_brk = parent->sh_brk;
     child->sh_brk->refs++;
+    uint64_t brk_value_flags =
+        spinlock_acquire_irqsave(&parent->sh_brk->lock);
     child->brk = parent->sh_brk->brk;   /* private snapshot, kept coherent */
+    spinlock_release_irqrestore(&parent->sh_brk->lock, brk_value_flags);
+    spinlock_release_irqrestore(&sh_brk_group_lock, brk_group_flags);
     child->persona = parent->persona;   /* LX_COMPAT L1: threads inherit
                                          * the process's number map */
     /* W32A-11: CLONE_VM shares one address_space object, so every sibling

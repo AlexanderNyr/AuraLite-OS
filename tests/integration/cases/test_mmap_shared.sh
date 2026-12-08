@@ -41,6 +41,8 @@ il_assert_grep "$LOG" "mmapshare: M4 MAP_SHARED across fork" \
 
 il_assert_grep_fixed "$LOG" "mmap(MAP_SHARED|MAP_ANONYMOUS) PASS" \
     "MAP_SHARED|MAP_ANONYMOUS mapping succeeds"
+il_assert_grep "$LOG" "\[proc\] fork: preparing snapshot" \
+    "mmapshare fork entered the G1b.4 snapshot transaction"
 
 # The decisive pair: shared really shares, private really does not.
 il_assert_grep "$LOG" "child observed the parent's write through MAP_SHARED PASS" \

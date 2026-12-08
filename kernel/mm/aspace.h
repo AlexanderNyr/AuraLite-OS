@@ -23,7 +23,8 @@ typedef struct address_space {
     struct vma *vma_list;
     uint64_t mmap_next;
 
-    /* SysV SHM attachments move here in G1b.5; currently must remain NULL. */
+    /* SysV SHM attachments are address-space-owned.  sysv_lock protects
+     * this list; each entry represents one mapping in this address space. */
     struct shm_attach *shm_attachments;
 } address_space_t;
 

@@ -71,8 +71,6 @@ struct exec_elfinfo {
 #define USER_STACK_SIZE        0x400000ULL  /* 4 MiB usable user stack */
 #define USER_STACK_GUARD_SIZE  0x1000ULL
 
-int sysvipc_fork_inherit(tcb_t *parent, tcb_t *child);
-
 /* Saved user-mode state from the syscall entry (set in syscall_entry.asm). */
 /* The user return frame is read through the syscall_saved_* per-CPU
  * accessor macros from kernel/arch/x86_64/syscall.h (already included
@@ -126,7 +124,6 @@ uint64_t address_space_release(address_space_t *as, uint32_t *refs_after) {
     uint64_t pml4_phys = as->pml4_phys;
     uint64_t kernel_pml4 = paging_get_kernel_pml4();
     ASSERT(pml4_phys != 0 && pml4_phys != kernel_pml4);
-    ASSERT(as->shm_attachments == NULL); /* G1b.5 owns this future list */
 
     /* The last TCB may have exited while this CPU still carries its CR3 in
      * kernel context.  Move to the shared kernel root before walking/freeing
@@ -136,6 +133,10 @@ uint64_t address_space_release(address_space_t *as, uint32_t *refs_after) {
         paging_switch_to(kernel_pml4);
 
     uint64_t freed_frames = paging_free_address_space(pml4_phys);
+
+    /* The PTE walk has dropped every remaining mapping reference.  Now the
+     * final SysV attachment may drop its separate segment-owner reference. */
+    sysvipc_shm_release_aspace(as);
 
     /* Preserve the existing fire-and-forget shootdown contract.  CPUs that
      * switched away are filtered by the per-CPU CR3/PCID residency tracker. */
@@ -565,38 +566,140 @@ static void fork_child_entry(void *arg) {
 }
 
 int64_t do_fork(void) {
-    tcb_t *self = sched_current();
-    if (!self || !self->aspace)
+    tcb_t *parent = sched_current();
+    if (!parent || !parent->aspace)
         return -EINVAL;
-    uint64_t user_rip = self && self->saved_user_rip ? self->saved_user_rip
-                                                     : syscall_saved_rcx;
-    uint64_t user_rflags = self && self->saved_user_rip ? self->saved_user_rflags
-                                                        : syscall_saved_r11;
-    uint64_t user_rsp = self && self->saved_user_rip ? self->saved_user_rsp
-                                                     : syscall_saved_rsp;
 
-    kprintf("[proc] fork: cloning address space (user RIP=0x%llx)\n",
+    address_space_t *parent_aspace = parent->aspace;
+    uint64_t user_rip = parent->saved_user_rip ? parent->saved_user_rip
+                                               : syscall_saved_rcx;
+    uint64_t user_rflags = parent->saved_user_rip ? parent->saved_user_rflags
+                                                  : syscall_saved_r11;
+    uint64_t user_rsp = parent->saved_user_rip ? parent->saved_user_rsp
+                                               : syscall_saved_rsp;
+
+    kprintf("[proc] fork: preparing snapshot (user RIP=0x%llx)\n",
             (unsigned long long)user_rip);
 
-    uint64_t child_pml4 = paging_clone_user_space();
-    if (child_pml4 == 0) {
-        kprintf("[proc] fork: address space clone failed\n");
+    /* Allocate the destination root/object before taking snapshot locks.
+     * The child remains private until every component has been committed. */
+    uint64_t child_pml4 = paging_new_address_space();
+    if (child_pml4 == 0)
         return -ENOMEM;
-    }
 
     address_space_t *child_aspace = address_space_create(child_pml4);
     if (!child_aspace) {
         (void)paging_free_address_space(child_pml4);
         return -ENOMEM;
     }
-    kprintf("[proc] fork: cloned to PML4 phys 0x%llx\n",
-            (unsigned long long)child_pml4);
 
-    /* Do not publish a half-initialised TCB on another CPU. */
-    tcb_t *parent = self;
+    /* Keep the complete snapshot and subsequent TCB setup in one syscall
+     * critical section.  No new TCB exists or is registry-visible yet. */
     uint64_t rflags;
     __asm__ volatile ("pushfq; popq %0; cli" : "=r"(rflags));
 
+    /*
+     * One fork snapshot spans all state that describes the parent mapping:
+     *
+     *   sh_brk_group_lock -> sysv_lock -> parent_aspace->vma_lock
+     *       -> optional sh_brk->lock -> paging vm_lock
+     *
+     * The group lock stabilizes the lazy parent->sh_brk pointer.  When a
+     * shared cell exists, acquire its value lock before dropping the group
+     * lock; the running parent TCB itself keeps one reference, so the cell
+     * cannot disappear during the snapshot.  If the pointer is NULL, retain
+     * the group lock through PTE cloning so the first CLONE_VM cannot publish
+     * a shared cell halfway through the brk/PTE snapshot.
+     *
+     * SHM attach/detach already takes sysv_lock before vma_lock.  mmap,
+     * munmap, mprotect and fault publication take vma_lock before vm_lock.
+     * brk operations take sh_brk->lock before vm_lock.  Keeping these locks
+     * across the clone prevents a CLONE_VM sibling from changing PTEs, VMAs,
+     * mmap_next, brk or SHM attachments between the component snapshots.
+     */
+    uint64_t brk_group_flags =
+        spinlock_acquire_irqsave(&sh_brk_group_lock);
+    uint64_t sysv_flags = sysvipc_fork_snapshot_lock();
+    uint64_t parent_vf =
+        spinlock_acquire_irqsave(&parent_aspace->vma_lock);
+
+    struct sh_brk *shared_brk = parent->sh_brk;
+    uint64_t brk_flags = 0;
+    if (shared_brk) {
+        brk_flags = spinlock_acquire_irqsave(&shared_brk->lock);
+        spinlock_release_irqrestore(&sh_brk_group_lock,
+                                    brk_group_flags);
+    }
+
+    uint64_t child_brk = task_brk_get(parent);
+    int fork_rc = 0;
+    int parent_cow_changed = 0;
+
+    /* PTE cloning consults the parent's VMA list to distinguish shared from
+     * private pages, so the same vma_lock must cover both this walk and the
+     * subsequent VMA metadata copy. */
+    if (paging_clone_user_space_locked(child_pml4, parent_aspace,
+                                       &parent_cow_changed) != 0) {
+        fork_rc = -ENOMEM;
+    }
+
+    /* The heap PTE tree and child_brk have now been captured under the same
+     * shared-cell + vm locks.  Release the break lock before VMA/SHM record
+     * allocations; parent vma_lock and sysv_lock still hold the rest of the
+     * snapshot state stable. */
+    if (shared_brk)
+        spinlock_release_irqrestore(&shared_brk->lock, brk_flags);
+    else
+        spinlock_release_irqrestore(&sh_brk_group_lock, brk_group_flags);
+
+    if (fork_rc == 0) {
+        uint64_t child_vf =
+            spinlock_acquire_irqsave(&child_aspace->vma_lock);
+
+        child_aspace->mmap_next = parent_aspace->mmap_next;
+
+        vma_t *vma = parent_aspace->vma_list;
+        while (vma) {
+            fork_rc = vma_clone_entry(&child_aspace->vma_list, vma);
+            if (fork_rc != 0)
+                break;
+            vma = vma->next;
+        }
+
+        /* The attachment records and nattch counters are copied while
+         * sysv_lock is still held, and while the same parent VMA lock keeps
+         * their PTE/VMA ranges fixed. */
+        if (fork_rc == 0)
+            fork_rc = sysvipc_fork_inherit_locked(parent_aspace,
+                                                  child_aspace);
+
+        spinlock_release_irqrestore(&child_aspace->vma_lock, child_vf);
+    }
+
+    spinlock_release_irqrestore(&parent_aspace->vma_lock, parent_vf);
+    sysvipc_fork_snapshot_unlock(sysv_flags);
+
+    /* A COW walk may have changed parent PTEs even when a later VMA/SHM
+     * allocation failed.  Do not continue (or roll back the child) until
+     * every CPU that could retain the parent's old writable translation has
+     * completed invalidation.  All snapshot locks are released above; the
+     * synchronous API temporarily enables local interrupts while waiting. */
+    if (parent_cow_changed)
+        tlb_shootdown_range_sync(parent_aspace->pml4_phys, 0, 0);
+
+    if (fork_rc != 0) {
+        /* This also unwinds a partially cloned PTE tree and any VMA backing
+         * references.  SHM inheritance is all-or-nothing and rolls its own
+         * nattch/list changes back before returning an error. */
+        (void)address_space_release(child_aspace, NULL);
+
+        if (rflags & 0x200ULL)
+            __asm__ volatile ("sti" ::: "memory");
+        return fork_rc;
+    }
+
+    /* The address-space snapshot is complete.  Only now allocate a child
+     * TCB, so registry readers can never observe a half-built fork object. */
     tcb_t *child = kthread_create_unstarted(fork_child_entry, NULL,
                                             "fork-child");
     if (child == NULL) {
@@ -606,139 +709,73 @@ int64_t do_fork(void) {
         return -EAGAIN;
     }
 
+    /* The child's address space is complete.  Only now attach it to the TCB
+     * and copy the non-VM process state before scheduler publication. */
     child->aspace = child_aspace;
     child->parent = parent;
-    proc_set_parent_pid(child, parent ? parent->id : 0);
+    proc_set_parent_pid(child, parent->id);
 
     /* Snapshot the user return frame before the parent can issue another
      * syscall and overwrite the per-CPU syscall save slots. */
     child->fork_user_rip    = user_rip;
     child->fork_user_rflags = user_rflags;
     child->fork_user_rsp    = user_rsp;
-    child->fork_user_rbx    = parent ? parent->saved_user_rbx : 0;
-    child->fork_user_rbp    = parent ? parent->saved_user_rbp : 0;
-    child->fork_user_r12    = parent ? parent->saved_user_r12 : 0;
-    child->fork_user_r13    = parent ? parent->saved_user_r13 : 0;
-    child->fork_user_r14    = parent ? parent->saved_user_r14 : 0;
-    child->fork_user_r15    = parent ? parent->saved_user_r15 : 0;
+    child->fork_user_rbx    = parent->saved_user_rbx;
+    child->fork_user_rbp    = parent->saved_user_rbp;
+    child->fork_user_r12    = parent->saved_user_r12;
+    child->fork_user_r13    = parent->saved_user_r13;
+    child->fork_user_r14    = parent->saved_user_r14;
+    child->fork_user_r15    = parent->saved_user_r15;
 
-    if (parent) {
-        child->tls_base = parent->tls_base;
-        child->user_gs_base = parent->user_gs_base;
+    child->tls_base = parent->tls_base;
+    child->user_gs_base = parent->user_gs_base;
 
-        /* Share open-file descriptions and copy descriptor flags. */
-        if (!child->fdtab) child->fdtab = fdtab_alloc();
-        vfs_fork_inherit(child->fdtab, parent->fdtab);
+    /* Share open-file descriptions and copy descriptor flags. */
+    if (!child->fdtab) child->fdtab = fdtab_alloc();
+    vfs_fork_inherit(child->fdtab, parent->fdtab);
 
-        /* A fork gets a separate break value, never the thread group's
-         * shared break cell. */
-        child->brk = task_brk_get(parent);
-        child->sh_brk = NULL;
-        child->persona = parent->persona;
-        
-        address_space_t *parent_aspace = parent->aspace;
+    /* fork() gets its own break value rather than joining the parent's
+     * CLONE_VM thread-group cell.  child_brk was read under that cell's lock
+     * as part of the PTE/VMA/SHM snapshot above. */
+    child->brk = child_brk;
+    child->sh_brk = NULL;
+    child->persona = parent->persona;
 
-        uint64_t parent_vf =
-            spinlock_acquire_irqsave(&parent_aspace->vma_lock);
-        /* The child is still unpublished, but take its destination lock too:
-         * vma_clone_entry() requires the destination list lock by contract. */
-        uint64_t child_vf =
-            spinlock_acquire_irqsave(&child_aspace->vma_lock);
+    /* POSIX fork: inherit dispositions and mask; pending signals start empty.
+     * SEM_UNDO adjustments are intentionally not inherited. */
+    for (int sig = 0; sig < NSIG; sig++)
+        child->sig_actions[sig] = parent->sig_actions[sig];
+    child->sig_mask = parent->sig_mask;
+    child->sig_pending = 0;
 
-        child_aspace->mmap_next = parent_aspace->mmap_next;
+    child->pgid = parent->pgid;
+    child->sid  = parent->sid;
+    child->ctty = parent->ctty;
+    child->is_session_leader = 0;
 
-        vma_t *vma = parent_aspace->vma_list;
-        int vma_rc = 0;
+    child->uid  = parent->uid;
+    child->euid = parent->euid;
+    child->suid = parent->suid;
+    child->gid  = parent->gid;
+    child->egid = parent->egid;
+    child->sgid = parent->sgid;
+    child->ngroups = parent->ngroups;
+    for (int i = 0; i < parent->ngroups; i++)
+        child->supplementary_gids[i] = parent->supplementary_gids[i];
+    child->umask = parent->umask;
 
-        while (vma) {
-            vma_rc = vma_clone_entry(&child_aspace->vma_list, vma);
-            if (vma_rc != 0)
-                break;
-
-            vma = vma->next;
-        }
-
-        spinlock_release_irqrestore(&child_aspace->vma_lock, child_vf);
-        spinlock_release_irqrestore(&parent_aspace->vma_lock, parent_vf);
-
-        if (vma_rc != 0) {
-            /* Release the child's address-space object reference. */
-            address_space_t *dead_as = child->aspace;
-            child->aspace = NULL;
-            (void)address_space_release(dead_as, NULL);
-
-            /* The child was never published, so it must not become a zombie. */
-            int abort_rc = thread_abort_unstarted(child);
-            if (abort_rc != 0) {
-                kprintf("[proc] FATAL: could not abort incomplete fork child "
-                        "(rc=%d)\n", abort_rc);
-            }
-
-            if (rflags & 0x200ULL)
-                __asm__ volatile ("sti" ::: "memory");
-            return -ENOMEM;
-        }
-
-        /* SysV SHM mappings were copied by the page-table clone, but the
-         * attachment bookkeeping is per TCB.  Duplicate each attachment and
-         * increment the segment's nattch count before the child is visible.
-         * The helper is transactional: on failure it leaves child->shm_-
-         * attachments empty and rolls back all increments. */
-        int shm_rc = sysvipc_fork_inherit(parent, child);
-        if (shm_rc != 0) {
-            /* Detach the object from the TCB before releasing its reference. */
-            address_space_t *dead_as = child->aspace;
-            child->aspace = NULL;
-            child_aspace = NULL;
-            (void)address_space_release(dead_as, NULL);
-
-            /* sysvipc_fork_inherit() rolls back its partial SHM inheritance;
-             * this TCB was never published and must be destroyed directly. */
-            int abort_rc = thread_abort_unstarted(child);
-            if (abort_rc != 0) {
-                kprintf("[proc] FATAL: could not abort incomplete fork child "
-                        "(rc=%d)\n", abort_rc);
-            }
-
-            if (rflags & 0x200ULL)
-                __asm__ volatile ("sti" ::: "memory");
-            return shm_rc;
-        }
-
-        /* POSIX fork: inherit dispositions and mask; pending signals start
-         * empty. SEM_UNDO adjustments are intentionally not inherited. */
-        for (int s = 0; s < NSIG; s++) child->sig_actions[s] = parent->sig_actions[s];
-        child->sig_mask = parent->sig_mask;
-        child->sig_pending = 0;
-
-        child->pgid = parent->pgid;
-        child->sid  = parent->sid;
-        child->ctty = parent->ctty;
-        child->is_session_leader = 0;
-
-        child->uid  = parent->uid;
-        child->euid = parent->euid;
-        child->suid = parent->suid;
-        child->gid  = parent->gid;
-        child->egid = parent->egid;
-        child->sgid = parent->sgid;
-        child->ngroups = parent->ngroups;
-        for (int i = 0; i < parent->ngroups; i++)
-            child->supplementary_gids[i] = parent->supplementary_gids[i];
-        child->umask = parent->umask;
-
-        for (int i = 0; i < VFS_PATH_MAX; i++) {
-            child->cwd[i] = parent->cwd[i];
-            if (parent->cwd[i] == '\0') break;
-        }
-
-        proc_children_link(parent, child);
+    for (int i = 0; i < VFS_PATH_MAX; i++) {
+        child->cwd[i] = parent->cwd[i];
+        if (parent->cwd[i] == '\0') break;
     }
+
+    proc_children_link(parent, child);
 
     /* All fields are set: the scheduler may now publish this child. */
     kthread_start(child);
 
-    if (rflags & 0x200ULL) __asm__ volatile ("sti" ::: "memory");
+    if (rflags & 0x200ULL)
+        __asm__ volatile ("sti" ::: "memory");
 
     kprintf("[proc] fork: parent returns child PID %llu\n",
             (unsigned long long)child->id);
@@ -1099,9 +1136,10 @@ static int64_t execve_image(const char *path, struct exec_args *ea, int depth) {
         return -ESRCH;
     }
 
-    /* G1b.5 will move SHM attachment ownership to address_space_t.
-     * For now, detach the current TCB's attachments before changing AS. */
-    sysvipc_shm_detach_all(cur);
+    /* SysV SHM mappings belong to the old address space, not this TCB.
+     * Keep the existing exec detach point; process-wide exec/reaper edge
+     * cases remain assigned to G1b.6. */
+    sysvipc_shm_detach_all(cur->aspace);
 
     /* 4) Switch to the new address space and atomically transfer the TCB's
      * owning pointer.  A procfs reader that already acquired the old object

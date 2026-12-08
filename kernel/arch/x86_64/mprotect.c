@@ -11,14 +11,19 @@
 
 static uint32_t mprotect_build_vma_flags(uint32_t old_flags, uint64_t prot) {
     uint32_t vflags = old_flags & ~(VMA_READ | VMA_WRITE | VMA_EXEC);
-    if (prot & PROT_READ)  vflags |= VMA_READ;
+    /* x86 has no independent read-disable bit for a user PTE. Any
+     * accessible mapping is readable, including PROT_WRITE/PROT_EXEC-only
+     * requests. PROT_NONE is represented by clearing the leaf USER bit. */
+    if (prot & (PROT_READ | PROT_WRITE | PROT_EXEC))
+        vflags |= VMA_READ;
     if (prot & PROT_WRITE) vflags |= VMA_WRITE;
     if (prot & PROT_EXEC)  vflags |= VMA_EXEC;
     return vflags;
 }
 
 static uint64_t mprotect_build_pte_flags(uint64_t prot) {
-    uint64_t pte_flags = PAGE_FLAG_PRESENT | PAGE_FLAG_USER;
+    uint64_t pte_flags = PAGE_FLAG_PRESENT;
+    if (prot != 0) pte_flags |= PAGE_FLAG_USER;
     if (prot & PROT_WRITE) pte_flags |= PAGE_FLAG_WRITABLE;
     if (!(prot & PROT_EXEC)) pte_flags |= PAGE_FLAG_NO_EXEC;
     return pte_flags;
@@ -196,6 +201,10 @@ void mprotect_remap_present_pages(vma_t *list,
         if (old_flags & PAGE_FLAG_COW) {
             new_flags &= ~PAGE_FLAG_WRITABLE;
             new_flags |= PAGE_FLAG_COW;
+            if (prot & PROT_WRITE)
+                new_flags |= PAGE_FLAG_COW_WRITABLE;
+            else
+                new_flags &= ~PAGE_FLAG_COW_WRITABLE;
         }
 
         /*

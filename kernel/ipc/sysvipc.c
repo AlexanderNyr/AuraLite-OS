@@ -10,17 +10,17 @@
  *     the object's 9-bit mode is consulted with owner/group/other and the
  *     process's supplementary groups.
  *   - shm segments are page-backed by PMM frames.  shmat maps those frames
- *     into the attaching process's address space with
- *     USER|WRITABLE|NO_EXEC; shmdt unmaps them.  IPC_RMID with nattch > 0
- *     marks the segment for destruction at the last detach.
- *   - SEM_UNDO records live on the TCB (sem_undo_list); thread exit
- *     applies them via sysvipc_cleanup_process().
+ *     into an address_space with USER|WRITABLE|NO_EXEC; attachment metadata
+ *     is owned by that address_space, so CLONE_VM threads share one list.
+ *     The final address-space release drops the final attachment.
+ *   - Each SHM PTE mapping holds a PMM frame reference; the segment retains
+ *     its own reference until IPC_RMID and the final detach.
+ *   - SEM_UNDO records remain TCB-local (sem_undo_list); thread exit applies
+ *     them via sysvipc_cleanup_process().
  *
- * Deliberate deviations from the plan's task list, annotated (house
- * convention): shm attachments SURVIVE execve (POSIX shmat semantics; the
- * plan's "exec closes like FD_CLOEXEC" would break the documented shared-
- * counter test and real programs), and no IPC_INFO/ipcperm system info is
- * exposed (non-goal /proc/sysvipc).
+ * Deliberate non-goal: no IPC_INFO/ipcperm system information is exposed
+ * (/proc/sysvipc).  The current exec path explicitly detaches SHM mappings;
+ * its process-wide semantics with CLONE_VM siblings remain in G1b.6.
  */
 
 #include "kernel/ipc/sysvipc.h"
@@ -47,7 +47,7 @@ int cur_euid_is_root(void);
 
 #define PAGE_SZ 4096ULL
 
-/* ---- per-process attachment / undo records (defined in thread.h) ---- */
+/* Address-space-owned SHM mapping records; TCB-owned SEM_UNDO records. */
 struct shm_attach { int shmid; uint64_t va; struct shm_attach *next; };
 struct sem_undo   { int semid; int semnum; int delta; struct sem_undo *next; };
 
@@ -95,6 +95,18 @@ struct sysv_msg {
 static struct sysv_msg msgs[SYSV_MAX_OBJS];
 
 static spinlock_t sysv_lock = SPINLOCK_UNLOCKED;
+
+/* Fork holds this outer lock while it snapshots PTEs, VMAs and SHM
+ * attachments.  Attachment mutations already use sysv_lock -> vma_lock, so
+ * the snapshot follows that established order rather than introducing a new
+ * address-space/global-lock inversion. */
+uint64_t sysvipc_fork_snapshot_lock(void) {
+    return spinlock_acquire_irqsave(&sysv_lock);
+}
+
+void sysvipc_fork_snapshot_unlock(uint64_t irq_flags) {
+    spinlock_release_irqrestore(&sysv_lock, irq_flags);
+}
 
 /* ======================= helpers ======================= */
 
@@ -193,16 +205,20 @@ int64_t sysv_semget(int64_t key, int nsems, int semflg) {
     return id;
 }
 
-int sysvipc_fork_inherit(tcb_t *parent, tcb_t *child) {
-    if (!parent || !child) return -EINVAL;
-    if (child->shm_attachments != NULL) return -EINVAL;
+int sysvipc_fork_inherit_locked(address_space_t *parent_as,
+                                address_space_t *child_as) {
+    if (!parent_as || !child_as) return -EINVAL;
+    if (child_as->shm_attachments != NULL) return -EINVAL;
 
-    uint64_t rf = spinlock_acquire_irqsave(&sysv_lock);
+    /* Caller holds sysv_lock and parent_as->vma_lock.  The first lock
+     * stabilizes this list and segment counts; the second keeps the source
+     * VMA/PTE state corresponding to these records unchanged.  The child is
+     * unpublished and its list is private. */
     struct shm_attach *new_head = NULL;
     struct shm_attach **tail = &new_head;
     int error = 0;
 
-    for (struct shm_attach *src = parent->shm_attachments;
+    for (struct shm_attach *src = parent_as->shm_attachments;
          src != NULL; src = src->next) {
         if (src->shmid < 0 || src->shmid >= SYSV_MAX_OBJS ||
             !shms[src->shmid].in_use) {
@@ -243,12 +259,10 @@ int sysvipc_fork_inherit(tcb_t *parent, tcb_t *child) {
             kfree(a);
             a = next;
         }
-        spinlock_release_irqrestore(&sysv_lock, rf);
         return error;
     }
 
-    child->shm_attachments = new_head;
-    spinlock_release_irqrestore(&sysv_lock, rf);
+    child_as->shm_attachments = new_head;
     return 0;
 }
 
@@ -581,20 +595,53 @@ uint64_t sysv_shmat(int shmid, uint64_t shmaddr, int shmflg) {
     if (!(shmflg & SYSV_SHM_RDONLY))
         pte_flags |= PAGE_FLAG_WRITABLE;
 
-    /*
-     * The reservation, VMA metadata and PTE installation are serialized
-     * against mmap/munmap and other shmat calls in the same address space.
-     */
-    for (int i = 0; i < m->npages; i++) {
-        paging_map(va + (uint64_t)i * PAGE_SZ,
-                   m->pages[i], pte_flags);
+    /* The segment owns one reference per frame.  Each address-space mapping
+     * owns another, separate from the additional references fork creates for
+     * child PTEs.  Acquire the whole set before installing any PTE. */
+    int retained = 0;
+    for (; retained < m->npages; retained++) {
+        if (pmm_inc_frame_ref(m->pages[retained]) != 0)
+            break;
+    }
+    if (retained != m->npages) {
+        for (int i = 0; i < retained; i++)
+            pmm_free_frame(m->pages[i]);
+        vma_remove_range(&as->vma_list, va, va + len);
+        spinlock_release_irqrestore(&as->vma_lock, vf);
+        kfree(a);
+        spinlock_release_irqrestore(&sysv_lock, rf);
+        return (uint64_t)-ENOMEM;
+    }
+
+    /* The reservation, VMA metadata and PTE installation are serialized
+     * against mmap/munmap and other shmat calls in the same address space. */
+    int mapped = 0;
+    for (; mapped < m->npages; mapped++) {
+        uint64_t page_va = va + (uint64_t)mapped * PAGE_SZ;
+        paging_map(page_va, m->pages[mapped], pte_flags);
+        if (paging_get_phys(page_va) != m->pages[mapped])
+            break;
+    }
+    if (mapped != m->npages) {
+        /* Drop any leaves installed by this attempt, then release every
+         * mapping reference acquired above.  The segment-owner references
+         * remain untouched. */
+        for (int i = 0; i < mapped; i++)
+            paging_unmap(va + (uint64_t)i * PAGE_SZ);
+        for (int i = 0; i < m->npages; i++)
+            pmm_free_frame(m->pages[i]);
+        vma_remove_range(&as->vma_list, va, va + len);
+        spinlock_release_irqrestore(&as->vma_lock, vf);
+        kfree(a);
+        spinlock_release_irqrestore(&sysv_lock, rf);
+        return (uint64_t)-ENOMEM;
     }
 
     memset(a, 0, sizeof(*a));
     a->shmid = shmid;
     a->va = va;
-    a->next = cur->shm_attachments;
-    cur->shm_attachments = a;
+    a->next = as->shm_attachments;
+    as->shm_attachments = a;
 
     m->nattch++;
     m->atime = now_sec();
@@ -615,29 +662,32 @@ int64_t sysv_shmdt(uint64_t shmaddr) {
     tcb_t *cur = sched_current();
     if (!cur || !cur->aspace)
         return -EINVAL;
+    address_space_t *as = cur->aspace;
     uint64_t rf = spinlock_acquire_irqsave(&sysv_lock);
-    struct shm_attach **pp = &cur->shm_attachments;
+    struct shm_attach **pp = &as->shm_attachments;
     while (*pp) {
         struct shm_attach *a = *pp;
         if (a->va == shmaddr) {
             *pp = a->next;
             if (a->shmid >= 0 && a->shmid < SYSV_MAX_OBJS && shms[a->shmid].in_use) {
                 struct sysv_shm *m = &shms[a->shmid];
-                address_space_t *as = cur->aspace;
-
                 uint64_t vf = spinlock_acquire_irqsave(&as->vma_lock);
 
-                for (int i = 0; i < m->npages; i++)
-                    paging_unmap(a->va + (uint64_t)i * PAGE_SZ);
+                for (int i = 0; i < m->npages; i++) {
+                    uint64_t page_va = a->va + (uint64_t)i * PAGE_SZ;
+                    uint64_t phys = paging_get_phys(page_va);
+                    if (phys == m->pages[i]) {
+                        paging_unmap(page_va);
+                        pmm_free_frame(phys); /* drop this AS mapping ref */
+                    }
+                }
 
                 vma_remove_range(&as->vma_list, a->va, a->va + m->size);
-
                 spinlock_release_irqrestore(&as->vma_lock, vf);
-                m->nattch--;
+                if (m->nattch > 0) m->nattch--;
                 m->dtime = now_sec();
-                if (m->nattch < 0) m->nattch = 0;
                 if (m->destroy_pending && m->nattch == 0) {
-                    shm_release_frames(m);
+                    shm_release_frames(m); /* drop segment-owner references */
                     memset(m, 0, sizeof(*m));
                 }
             }
@@ -951,45 +1001,42 @@ int64_t sysv_msgctl(int msqid, int cmd, uint64_t buf_user) {
 
 /* ======================= process teardown ======================= */
 
-/* Detach all shm segments attached by `t` (shared with cleanup; the undo
- * records are left intact so exec preserves them). */
-static void sysvipc_shm_detach_list(tcb_t *t) {
-    if (!t) return;
+/* Explicitly detach every SHM mapping in an active address space.  Used by
+ * the existing exec path.  Lock order matches shmat/shmdt:
+ * sysv_lock -> vma_lock -> paging vm_lock. */
+void sysvipc_shm_detach_all(address_space_t *as) {
+    if (!as) return;
 
     uint64_t rf = spinlock_acquire_irqsave(&sysv_lock);
-    struct shm_attach *a = t->shm_attachments;
-    t->shm_attachments = NULL;
+    struct shm_attach *a = as->shm_attachments;
+    as->shm_attachments = NULL;
 
     while (a) {
         struct shm_attach *next = a->next;
-
         if (a->shmid >= 0 && a->shmid < SYSV_MAX_OBJS &&
             shms[a->shmid].in_use) {
             struct sysv_shm *m = &shms[a->shmid];
-            address_space_t *as = t->aspace;
+            uint64_t vf = spinlock_acquire_irqsave(&as->vma_lock);
 
-            if (as) {
-                uint64_t vf = spinlock_acquire_irqsave(&as->vma_lock);
-
-                for (int i = 0; i < m->npages; i++)
-                    paging_unmap(a->va + (uint64_t)i * PAGE_SZ);
-
-                vma_remove_range(&as->vma_list, a->va, a->va + m->size);
-
-                spinlock_release_irqrestore(&as->vma_lock, vf);
+            for (int i = 0; i < m->npages; i++) {
+                uint64_t page_va = a->va + (uint64_t)i * PAGE_SZ;
+                uint64_t phys = paging_get_phys(page_va);
+                if (phys == m->pages[i]) {
+                    paging_unmap(page_va);
+                    pmm_free_frame(phys); /* drop this AS mapping ref */
+                }
             }
 
+            vma_remove_range(&as->vma_list, a->va, a->va + m->size);
+            spinlock_release_irqrestore(&as->vma_lock, vf);
             if (m->nattch > 0)
                 m->nattch--;
-
             m->dtime = now_sec();
-
             if (m->destroy_pending && m->nattch == 0) {
-                shm_release_frames(m);
+                shm_release_frames(m); /* drop segment-owner references */
                 memset(m, 0, sizeof(*m));
             }
         }
-
         kfree(a);
         a = next;
     }
@@ -997,14 +1044,39 @@ static void sysvipc_shm_detach_list(tcb_t *t) {
     spinlock_release_irqrestore(&sysv_lock, rf);
 }
 
+/* The address space has already had its PTE tree reaped, which dropped every
+ * mapping reference.  Release only attachment records and the segment-owner
+ * reference when IPC_RMID is pending and this was the final attachment. */
+void sysvipc_shm_release_aspace(address_space_t *as) {
+    if (!as) return;
 
-void sysvipc_shm_detach_all(tcb_t *t) {
-    sysvipc_shm_detach_list(t);
+    uint64_t rf = spinlock_acquire_irqsave(&sysv_lock);
+    struct shm_attach *a = as->shm_attachments;
+    as->shm_attachments = NULL;
+
+    while (a) {
+        struct shm_attach *next = a->next;
+        if (a->shmid >= 0 && a->shmid < SYSV_MAX_OBJS &&
+            shms[a->shmid].in_use) {
+            struct sysv_shm *m = &shms[a->shmid];
+            if (m->nattch > 0)
+                m->nattch--;
+            m->dtime = now_sec();
+            if (m->destroy_pending && m->nattch == 0) {
+                shm_release_frames(m); /* PTE mapping refs were already dropped */
+                memset(m, 0, sizeof(*m));
+            }
+        }
+        kfree(a);
+        a = next;
+    }
+
+    spinlock_release_irqrestore(&sysv_lock, rf);
 }
 
 void sysvipc_cleanup_process(tcb_t *t) {
     if (!t) return;
-    /* Apply SEM_UNDO records (reverse the recorded deltas). */
+    /* Apply this TCB's SEM_UNDO records (reverse the recorded deltas). */
     struct sem_undo *u = t->sem_undo_list;
     t->sem_undo_list = NULL;
     while (u) {
@@ -1021,8 +1093,8 @@ void sysvipc_cleanup_process(tcb_t *t) {
         u = nx;
     }
 
-    /* Detach all attached shm segments. */
-    sysvipc_shm_detach_list(t);
+    /* SHM attachment lifetime is address-space-wide and is handled by
+     * sysvipc_shm_release_aspace() at the final address-space put. */
 }
 
 /* Root check helper used by IPC_SET paths. */

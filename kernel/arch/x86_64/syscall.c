@@ -703,7 +703,11 @@ static uint64_t syscall_mmap(uint64_t addr, uint64_t len, uint64_t prot,
 
     uint32_t vflags = anonymous ? VMA_ANON : VMA_FILE;
 
-    if (prot & PROT_READ)  vflags |= VMA_READ;
+    /* x86 user PTEs cannot express write-only or execute-only access:
+     * every accessible mapping is readable in hardware. Keep VMA fault
+     * permissions consistent with the effective architecture permissions. */
+    if (prot & (PROT_READ | PROT_WRITE | PROT_EXEC))
+        vflags |= VMA_READ;
     if (prot & PROT_WRITE) vflags |= VMA_WRITE;
     if (prot & PROT_EXEC)  vflags |= VMA_EXEC;
     if (flags & MAP_SHARED) vflags |= VMA_SHARED;

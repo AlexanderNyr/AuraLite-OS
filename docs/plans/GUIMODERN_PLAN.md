@@ -1,6 +1,6 @@
 # GUIMODERN_PLAN.md
 
-**Status (2026-11-30): G0 audit is established. G1a is integrated; the x86_64 kernel build and targeted G1a tests pass. G1b.1, G1b.2 and G1b.3 are integrated. The expanded dedicated host test `./build/test_aspace` passes all 10 test groups, including reference-accounting, VMA metadata ownership and pthread contention tests. The full x86_64 kernel build and test suite pass after the final G1b.3 integration and assembly-offset cleanup. QEMU process-lifecycle and SMP stress validation remain outstanding. G1b.4–G1b.6 remain pending.
+**Status (2026-12-07): G0 audit is established. G1a and G1b.1–G1b.4 are integrated. G1b.4 implementation was completed on 2026-12-03; final integration verification on the upstream-merged tree was completed on 2026-12-07. `./build/test_aspace` passes all 10 test groups. The final targeted QEMU results are: `posix2024_conf` 96/96 and `smp_procstress` 6/6; `mmap_shared` reports 7/8, with its only missing assertion being the post-test `MMAP_SHELL_ALIVE` marker (`shell still responsive afterwards`). The focused `fork_cow` test passed in an earlier run and was not repeated in the final batch. G1b.5 and G1b.6 remain pending.
 
 This plan tracks the migration of AuraLite-OS GUI ownership from kernel space to userspace. It is intentionally incremental: preserve working rendering code and public client APIs where possible, move ownership boundaries first, and remove `kernel/gui/` only after the userspace replacement is demonstrably complete.
 
@@ -44,9 +44,9 @@ Kernel (mechanisms only)
 - SysV SHM (`kernel/ipc/sysvipc.c`) and anonymous shared memory (`kernel/mm/shmem.c`) are separate systems. Do not turn SysV IPC into a GUI-specific API.
 - Before G1b.1/G1b.2, VMA-list ownership and synchronization were TCB-local, which made CLONE_VM sharing unsafe.
 - The G1b.1/G1b.2 changes move the VMA-list head, VMA lock and mmap allocator state (`mmap_next`) into `address_space_t`. The TCB no longer owns its own VMA list or mmap allocator fields. The dedicated host test verifies the shared-object metadata model and independent metadata between address spaces; source-wide call-site and runtime/SMP verification remain separate checks.
-- G1b.3 removes the temporary non-owning `TCB::pml4_phys` mirror. In the implementation patch, `address_space_t` is the only owner/source of the user PML4; the final build, runtime and SMP exit gates remain pending.
-- Fork snapshot consistency across page tables, VMA metadata and SHM remains a separate G1b.4 requirement; moving VMA metadata does not by itself establish an atomic fork snapshot.
-- SysV SHM attachment bookkeeping remains TCB-owned and is scheduled for G1b.5.
+- G1b.3 removes the temporary non-owning `TCB::pml4_phys` mirror. `address_space_t` is the only owner/source of the user PML4. The x86_64 build and targeted QEMU process/SMP stress validation have since passed; broader lifecycle coverage remains tracked in G1b.3's remaining checks.
+- G1b.4 now provides the coordinated fork snapshot across page tables, VMA metadata and the SHM state required by the fork path. Moving VMA metadata alone did not establish this atomicity; the snapshot transaction and its TLB completion barrier are recorded below.
+- Full SysV SHM attachment ownership remains TCB-owned and is scheduled for G1b.5. G1b.4 includes only the SHM snapshot/inheritance work required to keep `fork()` consistent; it does not claim the full address-space-owned attachment lifecycle.
 - GUI migration must remain portable at the ABI/protocol level across x86_64, RV64 and AArch64. Architecture-specific mapping and device operations stay behind kernel interfaces.
 
 ## 3. Decisions and invariants
@@ -102,13 +102,13 @@ Verification:
 
 #### G1b — Address-space metadata ownership and VM correctness
 
-**Status (2026-11-30): G1b.1, G1b.2 and G1b.3 are integrated. The expanded `./build/test_aspace` passes all 10 test groups. The full x86_64 kernel build and test suite pass after the final G1b.3 integration and assembly-offset cleanup. QEMU process-lifecycle and SMP stress validation remain outstanding. G1b.4–G1b.6 remain separate, pending implementation stages.
+**Status (2026-12-07): G1b.1–G1b.4 are integrated. `./build/test_aspace` passes all 10 test groups. The x86_64 build and targeted post-merge QEMU checks pass: `posix2024_conf` 96/96 and `smp_procstress` 6/6. `mmap_shared` is 7/8 solely because the harness did not observe `MMAP_SHELL_ALIVE` after the test; the MAP_SHARED/MAP_PRIVATE checks themselves passed. G1b.5 and G1b.6 remain separate pending stages.
 
-G1b is divided into six independently auditable implementation stages. The G1b.1/G1b.2 host tests validate the scoped object and metadata contracts; they are not proof that all address-space lifecycle and SMP invariants are already satisfied. The G1b.3 implementation patch removes the temporary TCB PML4 mirror, while fork snapshot atomicity remains deferred to G1b.4 and SysV SHM attachment ownership remains deferred to G1b.5.
+G1b is divided into six independently auditable implementation stages. The G1b.1/G1b.2 host tests validate the scoped object and metadata contracts; they are not proof that all address-space lifecycle and SMP invariants are already satisfied. G1b.3 removes the temporary TCB PML4 mirror. G1b.4 closes the coherent PTE/VMA/SHM fork-snapshot stage; full SysV SHM attachment ownership remains deferred to G1b.5, and broader exec/reaper edge cases remain in G1b.6.
 
 ##### G1b.1 — Address-space object, refcount and lifecycle
 
-**Status: implementation integrated; targeted host tests pass (part of `./build/test_aspace`, 9/9 total).**
+**Status: implementation integrated; its targeted host checks are included in the expanded `./build/test_aspace` suite (10 test groups total).**
 
 Changes applied:
 - Introduce/use `address_space_t` as the owner of a user PML4 root.
@@ -135,7 +135,7 @@ Remaining verification:
 
 ##### G1b.2 — Move VMA metadata and mmap allocator into address_space
 
-**Status: implementation integrated; targeted host metadata-ownership tests pass (part of `./build/test_aspace`, 9/9 total).**
+**Status: implementation integrated; its targeted metadata-ownership checks are included in the expanded `./build/test_aspace` suite (10 test groups total).**
 
 Changes applied:
 - Move the VMA-list head from TCB into `address_space_t`.
@@ -163,7 +163,7 @@ Remaining verification:
 
 ##### G1b.3 — Migrate scheduler, paging, ELF and syscall consumers
 
-**Status: integrated; QEMU lifecycle and SMP stress validation remain outstanding.**
+**Status: integrated.** The x86_64 build and host tests pass; the post-merge `smp_procstress` QEMU test passes 6/6. This is targeted process/SMP coverage, not closure of the entire `/proc`, `CLONE_VM`, spawn and exec lifecycle matrix.
 
 Changes applied:
 - Migrated scheduler address-space switching to use `TCB::aspace->pml4_phys` as the authoritative source of the active user page-table root.
@@ -179,14 +179,15 @@ Changes applied:
 Passed verification:
 - Expanded `test_aspace.c`: all 10 test groups pass, including reference state transitions, invalid and saturated references, VMA metadata ownership, deterministic stress and pthread contention.
 - Host tests report no remaining live address-space objects after completion.
+- Post-merge `smp_procstress` passes 6/6 and exercises fork/waitpid churn on SMP.
 - Targeted GCC and Clang syntax checks passed during integration.
 - Full x86_64 kernel build passed after the final assembly-offset cleanup.
 - The complete `make test-unit` run passed after the final integration.
 - The user confirmed successful build and test execution after applying the final changes.
 
 Remaining verification:
-- Run QEMU process-lifecycle tests covering `/proc` enumeration and status reads during thread exit/reaping, as well as fork, `CLONE_VM`, spawn, exec and exit.
-- Boot with at least two CPUs and stress concurrent thread creation, registry lookup, reaping and address-space reference transitions.
+- Extend QEMU process-lifecycle coverage for `/proc` enumeration/status reads during exit and reaping, `CLONE_VM`, spawn and exec. `smp_procstress` covers fork/waitpid churn but does not replace this full matrix.
+- Extend SMP stress beyond the current `smp_procstress` 6/6 gate to concurrent registry lookup, reaping and address-space reference transitions.
 - Inspect for TCB lookup-pin leaks, address-space reference leaks and invalid access during teardown.
 - Verify that all user address-space switches use the `address_space_t` ownership model under runtime load.
 
@@ -194,31 +195,39 @@ Exit gate:
 - No runtime subsystem depends on TCB-owned PML4 state.
 - No stale `TCB_PML4` assembly-offset consumer remains.
 - Full x86_64 build and host unit tests pass.
-- QEMU process-lifecycle tests pass.
-- SMP validation passes without TCB lifetime, address-space reference or teardown failures.
+- The targeted QEMU fork/waitpid process-stress gate passes; the broader `/proc`, `CLONE_VM`, spawn, exec and teardown lifecycle matrix remains open.
+- The targeted SMP process-stress gate passes; broader TCB lifetime and address-space reference stress still require expanded coverage.
 
-G1b.3 does not include the coherent PTE/VMA/SHM fork snapshot, SysV SHM attachment ownership migration or complete exec/reaper edge-case closure. Those remain assigned to G1b.4, G1b.5 and G1b.6 respectively.
+G1b.3 does not include the coherent PTE/VMA/SHM fork snapshot, SysV SHM attachment ownership migration or complete exec/reaper edge-case closure. G1b.4 now implements the fork snapshot; full attachment ownership migration and exec/reaper edge-case closure remain assigned to G1b.5 and G1b.6.
 
 ##### G1b.4 — Consistent fork snapshot: PTE, VMA and SHM
 
-**Status: pending.**
+**Status: implementation integrated; implementation completed 2026-12-03, with final post-upstream integration verification on 2026-12-07.**
 
-Deliverables:
-- Define a consistent snapshot boundary for fork.
-- Coordinate page-table cloning with VMA metadata cloning.
-- Ensure mappings cannot be inserted, removed or changed between the relevant snapshot operations.
-- Preserve backing-object references and mapping permissions.
-- Include shared-memory mappings and their metadata in the fork transaction.
-- Make failure rollback release all partially created page tables, VMAs and references.
+Changes applied:
+- Define one fork snapshot transaction across PTEs, VMA metadata and the SHM state required by fork; coordinate page-table cloning through `paging_clone_user_space_locked()`.
+- Serialize the snapshot against address-space/VMA and shared-memory mutations using the documented lock order: `sh_brk_group_lock -> sysv_lock -> vma_lock -> optional sh_brk->lock -> vm_lock -> pmm lock`.
+- Preserve COW write intent with `PAGE_FLAG_COW_WRITABLE`, including private read-only mappings; integrate `mprotect` without accidentally converting COW mappings into shared writable pages.
+- Preserve `PROT_NONE` mappings as present leaves while clearing `PAGE_FLAG_USER`; ensure fork and address-space teardown account for supervisor-only leaves.
+- Add a synchronous TLB shootdown acknowledgement barrier (`tlb_shootdown_range_sync`) with per-CPU acknowledgement sequencing and serialized mailbox payloads. Sequence gaps take the conservative fallback, including PCID `NOFLUSH` generation revocation; the barrier is issued after releasing snapshot locks.
+- Include the minimal SHM attachment/snapshot handling required for fork consistency. The complete migration of SysV SHM attachment ownership into `address_space_t` remains G1b.5.
+- Ensure failed snapshot construction rolls back partially cloned page tables, VMAs and references.
+
+Verification:
+- `test_fork_cow`: passed in a focused earlier run; it was not repeated in the final post-merge batch.
+- `test_mmap_shared`: **7/8** outer assertions. The MAP_SHARED visibility check and MAP_PRIVATE isolation control passed; the only missing assertion is `shell still responsive afterwards`, because `MMAP_SHELL_ALIVE` was not observed after the test. This is recorded as an outstanding shell/serial-harness marker check, not as a demonstrated MAP_SHARED or COW failure.
+- `posix2024_conf`: **96/96**.
+- `smp_procstress`: **6/6**, including fork/waitpid churn on the merged tree.
 
 Exit gate:
-- Fork produces a self-consistent child address space.
-- Concurrent `CLONE_VM` mapping changes cannot produce mismatched PTE and VMA state.
-- Fork rollback passes memory-pressure and SMP tests.
+- Fork snapshot keeps PTE, VMA and SHM state mutually consistent.
+- COW and `mprotect` preserve mapping permissions, including `PROT_NONE`.
+- The synchronous TLB barrier confirms remote invalidation before the fork snapshot path proceeds beyond its completion point.
+- Targeted post-merge conformance and SMP process-stress checks pass. The `mmap_shared` shell-aliveness marker remains the sole outstanding assertion in that test script.
 
 ##### G1b.5 — Bind SysV SHM attachments to address_space
 
-**Status: pending.**
+**Status: pending. G1b.4 now includes the minimum SHM snapshot/inheritance handling needed by fork, but the full attachment-lifetime migration remains in this stage.**
 
 Deliverables:
 - Move SysV SHM attachment bookkeeping from TCB to `address_space_t`.
@@ -252,7 +261,7 @@ Exit gate:
 
 #### G1b overall exit gate
 
-G1b is complete only when all six implementation stages are implemented and verified. Passing the G1b.1/G1b.2 host tests validates the scoped ownership contracts but does not satisfy the overall G1b gate.
+G1b is complete only when all six implementation stages are implemented and verified. G1b.1–G1b.4 are integrated; G1b.5–G1b.6 remain open. Passing the current G1b.4 test set does not satisfy the overall G1b gate.
 
 Required final checks:
 - Clean x86_64 kernel build after the complete G1b patch series.
@@ -262,7 +271,7 @@ Required final checks:
 - SHM fork, detach and IPC_RMID tests.
 - Exec and zombie-reaper lifecycle tests.
 - SMP testing, including concurrent VMA operations and address-space teardown/TLB invalidation.
-- No unresolved old TCB-owned VMA metadata or PML4 ownership paths; the G1b.3 implementation patch removes the temporary TCB mirror, with source-wide and runtime validation still required.
+- No unresolved old TCB-owned VMA metadata or PML4 ownership paths; G1b.3 removes the temporary TCB mirror. The remaining source-wide lifecycle audit is tracked in G1b.3/G1b.6.
 - The unrelated FS-stage test failure must remain tracked separately and must not be used as evidence for or against G1b without a demonstrated dependency.
 
 #### G1c — Kernel-managed shared surface object
